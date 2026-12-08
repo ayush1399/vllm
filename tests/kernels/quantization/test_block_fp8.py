@@ -491,6 +491,8 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
     not current_platform.is_device_capability(90), reason="Gemma4 MTP FP8 is SM90-only"
 )
 @pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 8])
+@pytest.mark.parametrize("weight_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("offset", [0, 1])
 @pytest.mark.parametrize(
     "n,k,normalize",
     [
@@ -499,48 +501,73 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
         (1024, 2048, False),
         (1024, 1024, True),
         (2048, 1024, True),
+        (4096, 1024, True),
+        (8192, 1024, True),
+        (1024, 4096, False),
+        (1024, 8192, False),
     ],
 )
 @torch.inference_mode()
-def test_gemma4_mtp_fp8_gemv(num_tokens, n, k, normalize):
-    """Fusing tiny assistant producers/GEMVs preserves native FP8 projection values."""
-    from vllm.models.gemma4.nvidia.specialized_decode.mtp_kernels import fp8_gemv
+def test_gemma4_mtp_gemv(num_tokens, weight_dtype, offset, n, k, normalize):
+    """Fusing assistant producers/GEMVs preserves FP8 and BF16 projection values."""
+    from vllm.models.gemma4.nvidia.specialized_decode.mtp_kernels import (
+        bf16_gemv,
+        fp8_gemv,
+    )
 
     torch.manual_seed(0)
-    x = torch.randn((num_tokens, k), device="cuda", dtype=torch.bfloat16)
-    weight = (torch.randn((n, k), device="cuda") * 32).to(torch.float8_e4m3fn)
+    x = torch.randn(num_tokens * k + offset, device="cuda", dtype=torch.bfloat16)
+    x = x[offset:].view(num_tokens, k)
+    weight = (torch.randn((n, k), device="cuda") * 32).to(weight_dtype)
     scales = torch.ldexp(
         torch.ones((n // 128, k // 128), device="cuda"),
         torch.randint(-12, -4, (n // 128, k // 128), device="cuda"),
     )
     gamma = torch.randn(k, device="cuda", dtype=torch.bfloat16) if normalize else None
-    normalized = x
+    # FlashInfer's activation quantizer requires an aligned input pointer.
+    reference_input = x.clone()
+    normalized = reference_input
     if gamma is not None:
-        normalized = torch.empty_like(x)
-        torch.ops._C.rms_norm(normalized, x, gamma, 1e-6)
-    expected = flashinfer_fp8_blockscale_gemm(
-        normalized, weight, weight_scale=scales, out_dtype=torch.bfloat16
-    )
-    actual = fp8_gemv(x, weight, scales, gamma, 1e-6)
+        normalized = torch.empty_like(reference_input)
+        torch.ops._C.rms_norm(normalized, reference_input, gamma, 1e-6)
+    if weight_dtype == torch.bfloat16:
+        expected = torch.nn.functional.linear(normalized, weight)
+        actual = bf16_gemv(x, weight, gamma, 1e-6)
+    else:
+        expected = flashinfer_fp8_blockscale_gemm(
+            normalized, weight, weight_scale=scales, out_dtype=torch.bfloat16
+        )
+        actual = fp8_gemv(x, weight, scales, gamma, 1e-6)
     relative_l1 = (actual.float() - expected.float()).abs().sum(dim=-1) / (
         expected.float().abs().sum(dim=-1).clamp_min(1e-12)
     )
     assert torch.isfinite(actual).all()
-    assert relative_l1.max().item() <= 1e-3
+    assert relative_l1.max().item() <= (
+        1e-4 if weight_dtype == torch.bfloat16 else 1e-3
+    )
 
 
 @pytest.mark.skipif(
     not current_platform.is_device_capability(90), reason="Gemma4 MTP FP8 is SM90-only"
 )
 @pytest.mark.parametrize("stress", ["zero", "outlier", "small"])
-@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize(
+    "n,k,normalize",
+    [
+        (1024, 1024, False),
+        (1024, 1024, True),
+        (8192, 1024, False),
+        (8192, 1024, True),
+        (1024, 8192, False),
+    ],
+)
 @torch.inference_mode()
-def test_gemma4_mtp_fp8_gemv_quantization_boundaries(stress, normalize):
+def test_gemma4_mtp_fp8_gemv_quantization_boundaries(stress, normalize, n, k):
     """Zero groups and disparate magnitudes retain the native raw-scale contract."""
     from vllm.models.gemma4.nvidia.specialized_decode.mtp_kernels import fp8_gemv
 
     torch.manual_seed(123)
-    x = torch.randn((5, 1024), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((5, k), device="cuda", dtype=torch.bfloat16)
     if stress == "zero":
         x.zero_()
     elif stress == "small":
@@ -548,9 +575,9 @@ def test_gemma4_mtp_fp8_gemv_quantization_boundaries(stress, normalize):
     else:
         x.mul_(1e-4)
         x[:, 0] = 1024
-    weight = (torch.randn((1024, 1024), device="cuda") * 32).to(torch.float8_e4m3fn)
-    scales = torch.full((8, 8), 1 / 1024, device="cuda")
-    gamma = torch.ones(1024, device="cuda", dtype=torch.bfloat16) if normalize else None
+    weight = (torch.randn((n, k), device="cuda") * 32).to(torch.float8_e4m3fn)
+    scales = torch.full((n // 128, k // 128), 1 / 1024, device="cuda")
+    gamma = torch.ones(k, device="cuda", dtype=torch.bfloat16) if normalize else None
     normalized = x
     if gamma is not None:
         normalized = torch.empty_like(x)
@@ -568,23 +595,34 @@ def test_gemma4_mtp_fp8_gemv_quantization_boundaries(stress, normalize):
     not current_platform.is_device_capability(90), reason="Gemma4 MTP FP8 is SM90-only"
 )
 @pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 8, 12, 16, 20])
+@pytest.mark.parametrize("weight_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 @torch.inference_mode()
-def test_gemma4_mtp_concat_fp8_projection(num_tokens):
+def test_gemma4_mtp_concat_fp8_projection(num_tokens, weight_dtype):
     """Split-K fusion preserves the complete assistant pre-projection output."""
-    from vllm.models.gemma4.nvidia.specialized_decode.mtp_kernels import concat_fp8_gemm
+    from vllm.models.gemma4.nvidia.specialized_decode.mtp_kernels import (
+        concat_bf16_gemm,
+        concat_fp8_gemm,
+    )
 
     torch.manual_seed(42)
     x = torch.randn((num_tokens, 5376), device="cuda", dtype=torch.bfloat16)
     z = torch.randn_like(x)
-    weight = (torch.randn((1024, 10752), device="cuda") * 32).to(torch.float8_e4m3fn)
+    weight = (torch.randn((1024, 10752), device="cuda") * 32).to(weight_dtype)
     scales = torch.ldexp(
         torch.ones((8, 84), device="cuda"),
         torch.randint(-12, -4, (8, 84), device="cuda"),
     )
-    expected = flashinfer_fp8_blockscale_gemm(
-        torch.cat([x, z], dim=-1), weight, weight_scale=scales, out_dtype=torch.bfloat16
-    )
-    actual = concat_fp8_gemm(x, z, weight, scales)
+    if weight_dtype == torch.bfloat16:
+        expected = torch.nn.functional.linear(torch.cat([x, z], dim=-1), weight)
+        actual = concat_bf16_gemm(x, z, weight)
+    else:
+        expected = flashinfer_fp8_blockscale_gemm(
+            torch.cat([x, z], dim=-1),
+            weight,
+            weight_scale=scales,
+            out_dtype=torch.bfloat16,
+        )
+        actual = concat_fp8_gemm(x, z, weight, scales)
     error = (actual.float() - expected.float()).abs().sum(dim=-1)
     assert torch.isfinite(actual).all()
     assert torch.all(error <= expected.float().abs().sum(dim=-1) * 1e-3)
@@ -720,15 +758,22 @@ def _compiled_gemma4_gelu_mul(x):
     reason="Gemma4 PDL uses SM90 instructions",
 )
 @pytest.mark.parametrize("num_tokens", [1, 5, 8, 16, 20, 24, 31, 32, 128])
-@pytest.mark.parametrize("n", [2048, 5376])
+@pytest.mark.parametrize("n", [2048, 3072, 4096, 5120, 8192, 10240, 5376, 10752, 21504])
 @pytest.mark.parametrize("mode", [0, 1, 2])
+@pytest.mark.parametrize("weight_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 @torch.inference_mode()
-def test_gemma4_norm_gemm_graph_reads_current_normalized_inputs(num_tokens, n, mode):
+def test_gemma4_norm_gemm_graph_reads_current_normalized_inputs(
+    num_tokens, n, mode, weight_dtype
+):
     """PDL and the prefill fallback preserve carry/GEMM outputs after input changes."""
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         deepgemm_post_process_fp8_weight_block,
     )
-    from vllm.models.gemma4.nvidia.specialized_decode import linear, pdl  # noqa: F401
+    from vllm.models.gemma4.nvidia.specialized_decode import (  # noqa: F401
+        bf16,  # noqa: F401
+        linear,
+        pdl,
+    )
     from vllm.models.gemma4.nvidia.specialized_decode.full_chain import full_chain
 
     torch.manual_seed(714)
@@ -737,23 +782,27 @@ def test_gemma4_norm_gemm_graph_reads_current_normalized_inputs(num_tokens, n, m
     post = (1 + 0.1 * torch.randn(5376, device="cuda")).bfloat16()
     pre = (1 + 0.1 * torch.randn(5376, device="cuda")).bfloat16()
     scalar = torch.full((1,), 0.875, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(n, 5376, device="cuda").to(torch.float8_e4m3fn)
-    ws = torch.rand(n // 128, 42, device="cuda") / 5376**0.5
-    weight, ws = deepgemm_post_process_fp8_weight_block(
-        weight,
-        ws,
-        (128, 128),
-        use_e8m0=True,
-    )
-    assert pdl.initialize(x.device)
+    weight = torch.randn(n, 5376, device="cuda").to(weight_dtype)
+    quantize = weight_dtype == torch.float8_e4m3fn
+    if quantize:
+        ws = torch.rand(n // 128, 42, device="cuda") / 5376**0.5
+        weight, ws = deepgemm_post_process_fp8_weight_block(
+            weight, ws, (128, 128), use_e8m0=True
+        )
+        assert pdl.initialize(x.device)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        args = (x, residual, post, pre, scalar, weight, ws, mode)
-        torch.ops.vllm.gemma4_norm_gemm(*args)
+        if quantize:
+            args = (x, residual, post, pre, scalar, weight, ws, mode)
+            project = torch.ops.vllm.gemma4_norm_gemm
+        else:
+            args = (x, residual, post, pre, scalar, weight, mode)
+            project = torch.ops.vllm.gemma4_bf16_norm_gemm
+        project(*args)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            carry, output = torch.ops.vllm.gemma4_norm_gemm(*args)
+            carry, output = project(*args)
         for _ in range(4):
             x.copy_(torch.randn_like(x))
             residual.copy_(torch.randn_like(residual))
@@ -766,29 +815,47 @@ def test_gemma4_norm_gemm_graph_reads_current_normalized_inputs(num_tokens, n, m
                 scalar,
                 mode,
                 1e-6,
-            )
-            expected = torch.ops.vllm.flashinfer_deepgemm_blockscale_gemm_fp8_input(
-                q,
-                scales,
-                weight,
-                ws,
+                False,
+                quantize,
             )
             torch.testing.assert_close(carry, expected_carry, rtol=0, atol=0)
-            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+            if quantize:
+                expected = torch.ops.vllm.flashinfer_deepgemm_blockscale_gemm_fp8_input(
+                    q, scales, weight, ws
+                )
+                tolerance = torch.finfo(expected.dtype).eps / 2
+            else:
+                expected = torch.nn.functional.linear(q, weight)
+                tolerance = 1e-4
+            expected_fp32 = expected.float()
+            error = (output.float() - expected_fp32).abs().sum(-1)
+            scale = expected_fp32.abs().sum(-1).clamp_min(1e-12)
+            assert torch.all(error / scale <= tolerance)
     torch.cuda.current_stream().wait_stream(stream)
 
 
 @pytest.mark.skipif(
     not current_platform.is_device_capability(90), reason="Gemma4 split K uses SM90"
 )
-@pytest.mark.parametrize("num_tokens", [1, 5, 8])
+@pytest.mark.parametrize(
+    "weight_dtype,num_tokens",
+    [(torch.float8_e4m3fn, m) for m in (1, 5, 8)]
+    + [(torch.bfloat16, m) for m in (1, 5, 8, 20, 31)],
+)
+@pytest.mark.parametrize("n", [2048, 3072, 4096, 5120, 8192, 10240])
 @torch.inference_mode()
-def test_gemma4_qkv_partitions_preserve_projection_after_graph_replay(num_tokens):
+def test_gemma4_qkv_partitions_preserve_projection_after_graph_replay(
+    num_tokens, n, weight_dtype
+):
     """The QKV consumer receives current FP32 partitions and a lossless BF16 carry."""
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         deepgemm_post_process_fp8_weight_block,
     )
-    from vllm.models.gemma4.nvidia.specialized_decode import linear, pdl  # noqa: F401
+    from vllm.models.gemma4.nvidia.specialized_decode import (  # noqa: F401
+        bf16,
+        linear,
+        pdl,
+    )
     from vllm.models.gemma4.nvidia.specialized_decode.full_chain import full_chain
 
     torch.manual_seed(714)
@@ -797,30 +864,44 @@ def test_gemma4_qkv_partitions_preserve_projection_after_graph_replay(num_tokens
     post = torch.randn(5376, device="cuda", dtype=torch.bfloat16)
     pre = torch.randn_like(post)
     scalar = torch.full((1,), 0.875, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(2048, 5376, device="cuda").to(torch.float8_e4m3fn)
-    ws = torch.rand(16, 42, device="cuda") / 5376**0.5
-    weight, ws = deepgemm_post_process_fp8_weight_block(
-        weight, ws, (128, 128), use_e8m0=True
-    )
-    args = (x, residual, post, pre, scalar, weight, ws, 2, True)
-    torch.ops.vllm.gemma4_norm_qkv_partials(*args)
+    weight = torch.randn(n, 5376, device="cuda").to(weight_dtype)
+    quantize = weight_dtype == torch.float8_e4m3fn
+    if quantize:
+        ws = torch.rand(n // 128, 42, device="cuda") / 5376**0.5
+        weight, ws = deepgemm_post_process_fp8_weight_block(
+            weight, ws, (128, 128), use_e8m0=True
+        )
+        args = (x, residual, post, pre, scalar, weight, ws, 2, True)
+        project = torch.ops.vllm.gemma4_norm_qkv_partials
+    else:
+        args = (x, residual, post, pre, scalar, weight, 2, True, 6)
+        project = torch.ops.vllm.gemma4_bf16_norm_gemm
+    project(*args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        carry, partials = torch.ops.vllm.gemma4_norm_qkv_partials(*args)
+        carry, partials = project(*args)
     assert partials.dtype == torch.float32
-    assert partials.shape == (6, num_tokens, 2048)
+    assert partials.shape == (6, num_tokens, n)
     for _ in range(3):
         x.normal_()
         residual.normal_()
         graph.replay()
         expected_carry, q, scales = full_chain(
-            x, residual, post, pre, scalar, 2, 1e-6, True
+            x, residual, post, pre, scalar, 2, 1e-6, True, quantize
         )
-        expected = torch.ops.vllm.flashinfer_deepgemm_blockscale_gemm_fp8_input(
-            q, scales, weight, ws
-        )
+        if quantize:
+            expected = torch.ops.vllm.flashinfer_deepgemm_blockscale_gemm_fp8_input(
+                q, scales, weight, ws
+            )
+        else:
+            expected = torch.nn.functional.linear(q, weight)
         assert torch.equal(carry, expected_carry)
         total = torch.zeros_like(partials[0])
         for part in partials.unbind(0):
             total.add_(part)
-        torch.testing.assert_close(total, expected.float(), rtol=0.01, atol=2e-5)
+        if quantize:
+            torch.testing.assert_close(total, expected.float(), rtol=0.01, atol=2e-5)
+        else:
+            error = (total.bfloat16().float() - expected.float()).abs().sum(-1)
+            scale = expected.float().abs().sum(-1).clamp_min(1e-12)
+            assert torch.all(error / scale <= 1e-4)

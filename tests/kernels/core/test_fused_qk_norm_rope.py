@@ -244,19 +244,22 @@ def test_gemma4_preparation_preserves_native_qkv(
     reason="Gemma4 cache fusion is SM90-only",
 )
 @pytest.mark.parametrize("num_tokens", [1, 5, 20, 128, 4096])
-@pytest.mark.parametrize("head_dim,kv_heads", [(256, 2), (512, 1)])
+@pytest.mark.parametrize(
+    "head_dim,q_heads,kv_heads",
+    [(256, 4, 2), (512, 4, 1), (256, 8, 4), (512, 8, 1), (256, 16, 8), (512, 16, 2)],
+)
 @pytest.mark.parametrize("layout", ["NHD", "HND", "packed"])
 @pytest.mark.parametrize("partitions", [1, 6])
 @torch.inference_mode()
 def test_gemma4_preparation_writes_paged_cache_after_graph_replay(
-    num_tokens, head_dim, kv_heads, layout, partitions
+    num_tokens, head_dim, q_heads, kv_heads, layout, partitions
 ):
     """Preserve Q and cached KV under changed inputs, slots, and padded rows."""
     from vllm import _custom_ops as ops
     from vllm.models.gemma4.nvidia.specialized_decode.attention import prepare
 
     torch.manual_seed(714)
-    q_heads, page_size = 4, 16
+    page_size = 16
     pages = (num_tokens + 15) // 16 + 2
     x = torch.randn(
         num_tokens,

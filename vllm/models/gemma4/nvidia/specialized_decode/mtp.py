@@ -4,11 +4,15 @@
 
 import torch
 
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
     FP8BlockParams,
 )
 from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynamic128Sym
 from vllm.model_executor.models.gemma4_mtp import (
     Gemma4MTPDecoderLayer,
@@ -17,7 +21,8 @@ from vllm.model_executor.models.gemma4_mtp import (
 from vllm.sequence import IntermediateTensors
 
 from .attention import SpecializedGemma4MTPAttention
-from .mtp_kernels import maybe_mtp_fp8_gemv
+from .linear import SpecializedUnquantizedLinearMethod
+from .mtp_kernels import maybe_mtp_gemv
 from .norm import _maybe_gemma4_hybrid_norm_quant
 
 
@@ -29,6 +34,15 @@ class SpecializedGemma4MTPDecoderLayer(Gemma4MTPDecoderLayer):
         self._fuse_norm_quant = True
         self.self_attn.o_proj._gemma4_mtp_fp8_gemv = True
         self.mlp.down_proj._gemma4_mtp_fp8_gemv = True
+        for projection in (
+            self.self_attn.q_proj,
+            self.self_attn.o_proj,
+            self.mlp.gate_up_proj,
+            self.mlp.down_proj,
+        ):
+            if type(projection.quant_method) is UnquantizedLinearMethod:
+                projection._gemma4_mtp_bf16_gemv = True
+                projection.quant_method = SpecializedUnquantizedLinearMethod()
 
     def forward(
         self,
@@ -40,7 +54,7 @@ class SpecializedGemma4MTPDecoderLayer(Gemma4MTPDecoderLayer):
         residual = hidden_states
         projected_q = None
         if self._fuse_norm_quant:
-            projected_q = maybe_mtp_fp8_gemv(
+            projected_q = maybe_mtp_gemv(
                 self.self_attn.q_proj, residual, self.input_layernorm
             )
             if projected_q is None:
@@ -63,7 +77,7 @@ class SpecializedGemma4MTPDecoderLayer(Gemma4MTPDecoderLayer):
 
         gate_up = None
         if self._fuse_norm_quant:
-            gate_up = maybe_mtp_fp8_gemv(
+            gate_up = maybe_mtp_gemv(
                 self.mlp.gate_up_proj, hidden_states, self.pre_feedforward_layernorm
             )
             if gate_up is None:
@@ -91,20 +105,34 @@ def prepare_pre_projection(self) -> None:
     linear = self.model.pre_projection
     if (
         not self._fuse_pre_projection
-        or get_input_quant_key(linear) != kFp8Dynamic128Sym
-        or not getattr(linear, "_flashinfer_fp8_input_ue8m0", False)
         or self.model.backbone_hidden_size != 5376
         or self.model.hidden_size != 1024
     ):
         return
+    local_rows = self.model.hidden_size // get_tensor_model_parallel_world_size()
+    if type(linear.quant_method) is UnquantizedLinearMethod:
+        weight = linear.weight
+        if (
+            weight.shape == (local_rows, 10752)
+            and weight.is_cuda
+            and weight.is_contiguous()
+            and weight.dtype == torch.bfloat16
+            and linear.bias is None
+        ):
+            self.model._mtp_pre_weight = tensor_model_parallel_all_gather(weight, dim=0)
+        return
+    if get_input_quant_key(linear) != kFp8Dynamic128Sym or not getattr(
+        linear, "_flashinfer_fp8_input_ue8m0", False
+    ):
+        return
     params = FP8BlockParams.from_layer(linear)
     if (
-        params.weight.shape != (128, 10752)
+        params.weight.shape != (local_rows, 10752)
         or not params.weight.is_cuda
         or not params.weight.is_contiguous()
         or not params.block_scale.is_cuda
         or params.weight.dtype != torch.float8_e4m3fn
-        or params.block_scale.shape != (1, 84)
+        or params.block_scale.shape != (local_rows // 128, 84)
         or params.block_scale.dtype != torch.float32
     ):
         return
@@ -158,7 +186,7 @@ class SpecializedGemma4MultiTokenPredictor(Gemma4MultiTokenPredictor):
                 self._mtp_pre_weight,
                 self._mtp_pre_scales,
                 self.pre_projection.weight,
-                getattr(self.pre_projection, self._mtp_pre_scale_name),
+                getattr(self.pre_projection, self._mtp_pre_scale_name, None),
             )
         else:
             combined = torch.cat([inputs_embeds, hidden_states], dim=-1)

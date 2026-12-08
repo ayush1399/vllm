@@ -68,13 +68,61 @@ int launch(Params& p, cudaStream_t stream) {
                                 p.weight_scales, input, p.weight, p.input,
                                 p.scales, p.output));
 }
+
+template <int N>
+constexpr bool gate_up = N == 5376 || N == 10752 || N == 21504;
+
+template <int N>
+int initialize_shape() {
+  int e = initialize_kernel<N, 16, 16>();
+  if constexpr (gate_up<N>) {
+    if (!e) e = initialize_kernel<N, 32, 8>();
+    if constexpr (N == 10752) {
+      if (!e) e = initialize_kernel<N, 16, 9>();
+      if (!e) e = initialize_kernel<N, 32, 9>();
+    }
+  } else {
+    if (!e) e = initialize_kernel<N, 16, 7, 6>();
+  }
+  return e;
+}
+
+template <int N>
+int launch_shape(Params& p, cudaStream_t stream, bool split_k,
+                 bool fused_gate_producer) {
+  if constexpr (gate_up<N>) {
+    if (split_k) return int(cudaErrorInvalidValue);
+    if constexpr (N == 10752) {
+      if (fused_gate_producer && p.sms == 132) {
+        // TP4 gate/up on H100 at the measured MTP verification sizes.
+        if (p.rows == 5) {
+          p.sms = 84;
+          return launch<N, 16, 9>(p, stream);
+        }
+        if (p.rows == 20) {
+          p.sms = 84;
+          return launch<N, 32, 9>(p, stream);
+        }
+      }
+    }
+    if (p.rows > 16) return launch<N, 32, 8>(p, stream);
+  } else {
+    if (split_k) return launch<N, 16, 7, 6>(p, stream);
+  }
+  return launch<N, 16, 16>(p, stream);
+}
+
+// Sliding/global QKV and gate/up shards for TP8, TP4 and TP2.
+#define PROJECTION_SIZES(F) \
+  F(2048) F(3072) F(4096) F(5120) F(8192) F(10240) F(5376) F(10752) F(21504)
 }  // namespace
 
 extern "C" int initialize_pdl() {
-  int e = initialize_kernel<5376, 16, 16>();
-  if (!e) e = initialize_kernel<5376, 32, 8>();
-  if (!e) e = initialize_kernel<2048, 16, 16>();
-  if (!e) e = initialize_kernel<2048, 16, 7, 6>();
+  int e = 0;
+#define INIT(N) \
+  if (!e) e = initialize_shape<N>();
+  PROJECTION_SIZES(INIT)
+#undef INIT
   return e;
 }
 
@@ -83,11 +131,22 @@ static int launch_norm_gemm_impl(
     const __nv_bfloat16* pre, const __nv_bfloat16* scalar, void* carry, void* q,
     float* scales, void* weight, float* weight_scales, __nv_bfloat16* output,
     int rows, int n, int mode, int sms, cudaStream_t stream, bool split_k) {
-  if (rows < 1 || rows >= 32 || (n != 5376 && n != 2048) || mode < 0 ||
+  bool valid_shape = false;
+  switch (n) {
+#define VALID(N)        \
+  case N:               \
+    valid_shape = true; \
+    break;
+    PROJECTION_SIZES(VALID)
+#undef VALID
+  }
+  const bool is_gate_up = n == 5376 || n == 10752 || n == 21504;
+  if (rows < 1 || rows >= 32 || !valid_shape || mode < 0 ||
       (mode > 2 && mode != 11 && mode != 12) || sms < 1)
     return int(cudaErrorInvalidValue);
+  if (split_k && (is_gate_up || rows > 8)) return int(cudaErrorInvalidValue);
   const int pitch = (rows + 3) / 4 * 4;
-  const int bn = n == 5376 && rows > 16 ? 32 : 16;
+  const int bn = is_gate_up && rows > 16 ? 32 : 16;
   Params p{};
   p.rows = rows;
   p.sms = sms;
@@ -109,28 +168,33 @@ static int launch_norm_gemm_impl(
 #define NORM(F, S, I, B)                                                  \
   chain<8, F, S, true, I, true, true, true, B><<<rows, 672, 0, stream>>>( \
       x, residual, post, pre, carry, q, scales, pitch, 1e-6f, scalar)
-  if (mode == 0) {
-    NORM(false, false, false, false);
-  } else if (mode == 1) {
-    NORM(true, false, false, false);
-  } else if (mode == 11) {
-    NORM(false, false, false, true);
-  } else if (mode == 12) {
-    NORM(true, true, true, true);
-  } else {
-    NORM(true, true, true, false);
+  // A null producer input consumes the fused collective's activation buffers.
+  if (x != nullptr) {
+    if (mode == 0) {
+      NORM(false, false, false, false);
+    } else if (mode == 1) {
+      NORM(true, false, false, false);
+    } else if (mode == 11) {
+      NORM(false, false, false, true);
+    } else if (mode == 12) {
+      NORM(true, true, true, true);
+    } else {
+      NORM(true, true, true, false);
+    }
   }
 #undef NORM
   e = int(cudaGetLastError());
   if (e) return e;
-  if (split_k) {
-    if (n != 2048 || rows > 8) return int(cudaErrorInvalidValue);
-    return launch<2048, 16, 7, 6>(p, stream);
+  switch (n) {
+#define LAUNCH(N) \
+  case N:         \
+    return launch_shape<N>(p, stream, split_k, x == nullptr && mode == 11);
+    PROJECTION_SIZES(LAUNCH)
+#undef LAUNCH
   }
-  if (n == 2048) return launch<2048, 16, 16>(p, stream);
-  if (rows > 16) return launch<5376, 32, 8>(p, stream);
-  return launch<5376, 16, 16>(p, stream);
+  return int(cudaErrorInvalidValue);
 }
+#undef PROJECTION_SIZES
 
 extern "C" int launch_norm_gemm(
     const __nv_bfloat16* x, const void* residual, const __nv_bfloat16* post,

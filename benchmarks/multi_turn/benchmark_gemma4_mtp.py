@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Matched Gemma4 FP8 MTP generation timing and optional offline GSM8K evaluation.
+"""Matched Gemma4 MTP generation timing and optional offline GSM8K evaluation.
 
 Run once per source tree and k, with identical flags and checkpoints. Generation
 latency includes prefill, drafting, verification, sampling and CPU overhead.
@@ -48,6 +48,7 @@ def inspect_worker(worker):
     return {
         "runtime_config": {
             "activation_dtype": str(config.model_config.dtype),
+            "weight_quantization": config.model_config.quantization,
             "kv_cache_dtype": config.cache_config.cache_dtype,
             "max_model_len": config.model_config.max_model_len,
             "tensor_parallel_size": config.parallel_config.tensor_parallel_size,
@@ -104,16 +105,36 @@ def inspect_worker(worker):
             }
         ),
         "target_full_chain": full_chain,
+        "target_fused_collective": [
+            getattr(layer, "_fused_collective_enabled", False)
+            for layer in target.layers
+        ],
         "target_pdl_gate_up": [
             getattr(layer.mlp.gate_up_proj, "_gemma4_pdl", False)
+            or getattr(layer.mlp.gate_up_proj, "_gemma4_bf16_pdl", False)
             for layer in target.layers
         ],
         "target_pdl_qkv": [
             getattr(layer.self_attn.qkv_proj, "_gemma4_pdl", False)
+            or getattr(layer.self_attn.qkv_proj, "_gemma4_bf16_pdl", False)
             for layer in target.layers
         ],
         "replicated_pre_projection": getattr(draft, "_mtp_pre_weight", None)
         is not None,
+        "target_qkv_weight_dtypes": [
+            str(layer.self_attn.qkv_proj.weight.dtype) for layer in target.layers
+        ],
+        "draft_projection_weight_dtypes": {
+            name: str(module.weight.dtype)
+            for name, module in draft.named_modules()
+            if name.endswith(
+                ("q_proj", "o_proj", "gate_up_proj", "down_proj", "pre_projection")
+            )
+            and hasattr(module, "weight")
+        },
+        "draft_linear_methods": [
+            type(layer.self_attn.q_proj.quant_method).__name__ for layer in draft.layers
+        ],
         "draft_raw_gemv": [
             getattr(layer.self_attn.o_proj, "_gemma4_mtp_fp8_gemv", False)
             for layer in draft.layers
@@ -260,11 +281,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft-model", required=True)
+    parser.add_argument("--expected-draft-weight-dtype", choices=["fp8", "bf16"])
+    parser.add_argument("--tp-size", type=int, choices=[2, 4, 8], default=8)
     parser.add_argument("--k", type=int, choices=[1, 2, 3, 4], required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--input-lens", type=int, nargs="+", default=[128, 2048, 20000])
     parser.add_argument("--output-len", type=int, default=64)
+    parser.add_argument("--max-capture-size", type=int, default=32)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--eager", action="store_true")
@@ -283,6 +307,9 @@ def main():
         "--gemma4-pdl", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument(
+        "--gemma4-fused-allreduce", action=argparse.BooleanOptionalAction, default=False
+    )
+    parser.add_argument(
         "--decode-backend", choices=["auto", "latency_specialized"], default="auto"
     )
     args = parser.parse_args()
@@ -290,6 +317,8 @@ def main():
         parser.error("Pass both --gsm8k-train and --gsm8k-test")
     if args.repeat < 1 or args.warmup < 0:
         parser.error("--repeat must be positive and --warmup nonnegative")
+    if args.max_capture_size < 1:
+        parser.error("--max-capture-size must be positive")
     if args.quality_only != (args.gsm8k_test is not None):
         parser.error("Use --quality-only with GSM8K files; run performance separately")
     if args.quality_only and args.profile_dir:
@@ -319,6 +348,7 @@ def main():
             {
                 "decode_backend": args.decode_backend,
                 "gemma4_pdl": args.gemma4_pdl,
+                "gemma4_fused_allreduce": args.gemma4_fused_allreduce,
             }
             if args.decode_backend != "auto"
             else {}
@@ -340,7 +370,7 @@ def main():
         worker_extension_cls=(
             "benchmarks.multi_turn.benchmark_gemma4_mtp.WorkerExtension"
         ),
-        tensor_parallel_size=8,
+        tensor_parallel_size=args.tp_size,
         dtype="bfloat16",
         kv_cache_dtype="bfloat16",
         max_model_len=max(4096, max(args.input_lens) + args.output_len + 32),
@@ -356,7 +386,7 @@ def main():
         attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 4},
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
-            "cudagraph_capture_sizes": list(range(1, 33)),
+            "cudagraph_capture_sizes": list(range(1, args.max_capture_size + 1)),
         },
         hf_overrides={"text_config": {"use_bidirectional_attention": None}},
         speculative_config=speculative_config,
@@ -366,6 +396,8 @@ def main():
         "model_executor/models/gemma4.py",
         "model_executor/models/gemma4_mtp.py",
         "models/gemma4/nvidia/specialized_decode/config.py",
+        "models/gemma4/nvidia/specialized_decode/collective.py",
+        "models/gemma4/nvidia/specialized_decode/collective_driver.cu",
         "models/gemma4/nvidia/specialized_decode/linear.py",
         "models/gemma4/nvidia/specialized_decode/model.py",
         "models/gemma4/nvidia/specialized_decode/mtp.py",
@@ -373,6 +405,9 @@ def main():
         "models/gemma4/nvidia/specialized_decode/full_chain.py",
         "models/gemma4/nvidia/specialized_decode/mtp_kernels.py",
         "models/gemma4/nvidia/specialized_decode/pdl.py",
+        "models/gemma4/nvidia/specialized_decode/bf16.py",
+        "models/gemma4/nvidia/specialized_decode/bf16_driver.cu",
+        "models/gemma4/nvidia/specialized_decode/bf16_mma.cuh",
         "models/gemma4/nvidia/specialized_decode/pdl_driver.cu",
         "models/gemma4/nvidia/specialized_decode/pdl_gemm.cuh",
         "models/gemma4/nvidia/specialized_decode/full_chain.cuh",
@@ -435,6 +470,18 @@ def main():
         },
         "cases": [],
     }
+    if args.expected_draft_weight_dtype is not None:
+        expected = {
+            "fp8": "torch.float8_e4m3fn",
+            "bf16": "torch.bfloat16",
+        }[args.expected_draft_weight_dtype]
+        for rank, worker in enumerate(result["workers"]):
+            actual = worker["draft_projection_weight_dtypes"]
+            if not actual or any(dtype != expected for dtype in actual.values()):
+                raise RuntimeError(
+                    f"Rank {rank}: expected draft projections {expected}, got {actual}"
+                )
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     def save():

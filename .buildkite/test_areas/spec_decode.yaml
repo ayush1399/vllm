@@ -631,11 +631,11 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (8xH100) Gemma4 FP8 MTP producers"
+- label: ":nvidia: (8xH100) Gemma4 MTP producers (FP8/BF16, TP2/4/8)"
   key: spec-decode-gemma4-fp8-producers
   device: h100
   num_devices: 8
-  timeout_in_minutes: 60
+  timeout_in_minutes: 180
   working_dir: "/vllm-workspace/tests"
   source_file_dependencies:
     - vllm/model_executor/warmup/
@@ -645,10 +645,12 @@ steps:
     - vllm/model_executor/kernels/linear/
     - csrc/quantization/fused_kernels/
     - tests/v1/e2e/spec_decode/mtp/gemma4/test_mtp.py
+    - tests/kernels/core/test_fused_allreduce_gemma_rms_norm.py
     - tests/kernels/attention/test_flash_attn.py
   commands:
     - >-
       pytest -v -s
-      v1/e2e/spec_decode/mtp/gemma4/test_mtp.py::test_fp8_mtp_producer_outputs
+      v1/e2e/spec_decode/mtp/gemma4/test_mtp.py::test_mtp_producer_outputs
+      kernels/core/test_fused_allreduce_gemma_rms_norm.py::test_gemma4_full_chain_collective_graph_replay
       v1/e2e/spec_decode/mtp/gemma4/test_mtp.py::test_fp8_decode_graph_padding
       kernels/attention/test_flash_attn.py::test_gemma4_combine_quant_ignores_padded_requests_after_graph_replay

@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
 )
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
@@ -22,6 +23,42 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
+def row_projection(linear, activation, reduce_results=True):
+    if reduce_results:
+        return linear(activation)[0]
+    if not linear.input_is_parallel or linear.bias is not None:
+        raise ValueError(
+            "Gemma4 partial projections require parallel inputs and no bias"
+        )
+    return linear.quant_method.apply(linear, activation, None)
+
+
+class SpecializedUnquantizedLinearMethod(UnquantizedLinearMethod):
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        from .bf16 import initialize
+        from .config import pdl_enabled
+
+        weight = layer.weight
+        layer._gemma4_bf16_pdl = (
+            pdl_enabled()
+            and layer.bias is None
+            and not getattr(layer, "gather_output", False)
+            and weight.dtype == torch.bfloat16
+            and weight.shape in ((2048, 5376), (21504, 5376))
+            and weight.is_contiguous()
+            and initialize(weight.device)
+        )
+
+    def apply(self, layer, x, bias=None):
+        from .mtp_kernels import maybe_mtp_gemv
+
+        output = maybe_mtp_gemv(layer, x)
+        if output is not None:
+            return output if bias is None else output + bias
+        return super().apply(layer, x, bias)
+
+
 class SpecializedFp8BlockScaledKernel(FlashInferFp8DeepGEMMDynamicBlockScaledKernel):
     def input_quant_key(self) -> QuantKey:
         return kFp8Dynamic128Sym
@@ -30,6 +67,7 @@ class SpecializedFp8BlockScaledKernel(FlashInferFp8DeepGEMMDynamicBlockScaledKer
         super().process_weights_after_loading(layer)
         layer._flashinfer_fp8_input_ue8m0 = self.fallback.use_deep_gemm_e8m0
         from .config import pdl_enabled
+        from .pdl import PDL_OUTPUT_SIZES
 
         params = self._get_layer_params(layer)
         layer._gemma4_pdl = False
@@ -37,7 +75,8 @@ class SpecializedFp8BlockScaledKernel(FlashInferFp8DeepGEMMDynamicBlockScaledKer
             pdl_enabled()
             and layer.bias is None
             and not getattr(layer, "gather_output", False)
-            and params.weight.shape in ((5376, 5376), (2048, 5376))
+            and params.weight.shape[1:] == (5376,)
+            and params.weight.shape[0] in PDL_OUTPUT_SIZES
             and params.weight.is_contiguous()
             and params.block_scale.dtype == torch.float32
             and params.block_scale.is_contiguous()

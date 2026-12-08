@@ -387,6 +387,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "post_weight, "
       "Tensor pre_weight, Tensor scalar, Tensor! carry, Tensor! output, "
       "Tensor! scales, int mode, float epsilon) -> ()");
+  ops.def(
+      "gemma4_bf16_full_chain_out(Tensor input, Tensor residual, Tensor "
+      "post_weight, Tensor pre_weight, Tensor scalar, Tensor! carry, "
+      "Tensor! output, Tensor! scales, int mode, float epsilon) -> ()");
 
   ops.def(
       "rms_norm_per_block_quant(Tensor! result, Tensor input, "

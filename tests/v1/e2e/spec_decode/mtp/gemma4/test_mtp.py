@@ -9,7 +9,12 @@ from decimal import Decimal
 import pytest
 import regex as re
 
-from tests.utils import multi_gpu_test, single_gpu_only
+from tests.utils import (
+    create_new_process_for_each_test,
+    multi_gpu_marks,
+    multi_gpu_test,
+    single_gpu_only,
+)
 from vllm import SamplingParams
 from vllm.platforms import current_platform
 
@@ -64,16 +69,40 @@ def _target_full_chain_enabled(model):
     ) and _gemma4_can_run_full_chain(target, x, None)
 
 
-def _has_fp8_assistant(worker):
-    from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kFp8Dynamic128Sym,
+def _draft_model_config(weight_dtype):
+    defaults = {
+        "fp8": "BarraHome/gemma-4-31B-it-assistant-FP8-block",
+        "bf16": "google/gemma-4-31B-it-assistant",
+    }
+    model = os.environ.get(
+        f"GEMMA4_{weight_dtype.upper()}_MTP_MODEL",
+        os.environ.get("GEMMA4_MTP_MODEL", defaults[weight_dtype]),
     )
+    config = {"model": model}
+    if model == defaults["fp8"]:
+        config["revision"] = "de7ff3104b262961de9c8e0639a6070df4ea457c"
+    return config
 
+
+def _assistant_projection_dtypes(worker):
     runner = worker.model_runner
     drafter = getattr(runner, "speculator", None) or runner.drafter
-    return get_input_quant_key(drafter.model.model.layers[0].self_attn.q_proj) == (
-        kFp8Dynamic128Sym
+    return sorted(
+        {
+            str(module.weight.dtype)
+            for name, module in drafter.model.model.named_modules()
+            if name.endswith(
+                (
+                    "q_proj",
+                    "o_proj",
+                    "gate_up_proj",
+                    "down_proj",
+                    "pre_projection",
+                    "post_projection",
+                )
+            )
+            and hasattr(module, "weight")
+        }
     )
 
 
@@ -81,8 +110,20 @@ def _target_pdl_enabled(model):
     from vllm.model_executor.models.gemma4 import Gemma4Model
 
     target = next(m for m in model.modules() if isinstance(m, Gemma4Model))
+    return any(
+        getattr(linear, "_gemma4_pdl", False)
+        or getattr(linear, "_gemma4_bf16_pdl", False)
+        for layer in target.layers
+        for linear in (layer.self_attn.qkv_proj, layer.mlp.gate_up_proj)
+    )
+
+
+def _target_collective_enabled(model):
+    from vllm.model_executor.models.gemma4 import Gemma4Model
+
+    target = next(m for m in model.modules() if isinstance(m, Gemma4Model))
     return all(
-        getattr(layer.mlp.gate_up_proj, "_gemma4_pdl", False) for layer in target.layers
+        getattr(layer, "_fused_collective_enabled", False) for layer in target.layers
     )
 
 
@@ -99,9 +140,7 @@ def test_fp8_decode_graph_padding(
     spec = (
         {
             "method": "mtp",
-            "model": os.environ.get(
-                "GEMMA4_MTP_MODEL", "google/gemma-4-31B-it-assistant"
-            ),
+            **_draft_model_config("fp8"),
             "num_speculative_tokens": num_speculative_tokens,
         }
         if num_speculative_tokens
@@ -127,6 +166,11 @@ def test_fp8_decode_graph_padding(
         compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16, 20]},
         speculative_config=spec,
     ) as runner:
+        if num_speculative_tokens:
+            assert (
+                runner.llm.collective_rpc(_assistant_projection_dtypes)
+                == [["torch.float8_e4m3fn"]] * 8
+            )
         generated = runner.llm.chat(
             [
                 [
@@ -155,9 +199,20 @@ def test_fp8_decode_graph_padding(
     not current_platform.is_device_capability(90), reason="SM90 FP8 producers"
 )
 @pytest.mark.parametrize("num_speculative_tokens", [1, 2, 3, 4])
-@multi_gpu_test(num_gpus=8)
-def test_fp8_mtp_producer_outputs(
-    monkeypatch, vllm_runner, num_speculative_tokens, enable_pickle, tmp_path
+@pytest.mark.parametrize(
+    "tp_size",
+    [pytest.param(tp, marks=multi_gpu_marks(num_gpus=tp)) for tp in (2, 4, 8)],
+)
+@pytest.mark.parametrize("weight_dtype", ["fp8", "bf16"])
+@create_new_process_for_each_test()
+def test_mtp_producer_outputs(
+    monkeypatch,
+    vllm_runner,
+    num_speculative_tokens,
+    tp_size,
+    weight_dtype,
+    enable_pickle,
+    tmp_path,
 ):
     """Select the fused target path and answer short arithmetic prompts correctly."""
     monkeypatch.setenv("VLLM_USE_DEEP_GEMM_E8M0", "1")
@@ -167,13 +222,19 @@ def test_fp8_mtp_producer_outputs(
     ]
     outputs = []
     profile_dir = tmp_path / "profile"
+    model_name = (
+        os.environ.get("GEMMA4_FP8_MODEL", "RedHatAI/gemma-4-31B-it-FP8-block")
+        if weight_dtype == "fp8"
+        else os.environ.get("GEMMA4_BF16_MODEL", "google/gemma-4-31B-it")
+    )
     for enabled in (True, False):
         with vllm_runner(
-            os.environ.get("GEMMA4_FP8_MODEL", "RedHatAI/gemma-4-31B-it-FP8-block"),
+            model_name,
             additional_config={
-                "decode_backend": "latency_specialized" if enabled else "auto"
+                "decode_backend": "latency_specialized" if enabled else "auto",
+                "gemma4_fused_allreduce": num_speculative_tokens == 4,
             },
-            tensor_parallel_size=8,
+            tensor_parallel_size=tp_size,
             profiler_config={
                 "profiler": "torch",
                 "torch_profiler_dir": str(profile_dir),
@@ -192,15 +253,29 @@ def test_fp8_mtp_producer_outputs(
             compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16, 20]},
             speculative_config={
                 "method": "mtp",
-                "model": os.environ.get(
-                    "GEMMA4_MTP_MODEL", "google/gemma-4-31B-it-assistant"
-                ),
+                **_draft_model_config(weight_dtype),
                 "num_speculative_tokens": num_speculative_tokens,
             },
         ) as runner:
-            assert runner.llm.apply_model(_target_full_chain_enabled) == [enabled] * 8
-            assert runner.llm.apply_model(_target_pdl_enabled) == [enabled] * 8
-            fp8_draft = runner.llm.collective_rpc(_has_fp8_assistant)
+            assert (
+                runner.llm.apply_model(_target_full_chain_enabled)
+                == [enabled] * tp_size
+            )
+            assert (
+                runner.llm.apply_model(_target_pdl_enabled)
+                == [enabled and (weight_dtype == "fp8" or tp_size != 4)] * tp_size
+            )
+            expected_dtype = (
+                "torch.float8_e4m3fn" if weight_dtype == "fp8" else "torch.bfloat16"
+            )
+            assert (
+                runner.llm.collective_rpc(_assistant_projection_dtypes)
+                == [[expected_dtype]] * tp_size
+            )
+            assert (
+                runner.llm.apply_model(_target_collective_enabled)
+                == [enabled and num_speculative_tokens == 4] * tp_size
+            )
             if enabled:
                 runner.llm.start_profile("mtp-producers")
             generated = []
@@ -227,14 +302,26 @@ def test_fp8_mtp_producer_outputs(
                     if event.get("cat") == "kernel"
                 }
                 assert any("chain<" in name for name in names)
-                assert any("gemma4_pdl_gemm_kernel" in name for name in names)
-                assert any("combine_quant" in name for name in names)
+                if num_speculative_tokens == 4:
+                    assert any("fused_chain<" in name for name in names)
+                if weight_dtype == "fp8" or tp_size != 4:
+                    assert any("gemma4_pdl_gemm_kernel" in name for name in names)
+                if weight_dtype == "fp8":
+                    assert any("combine_quant" in name for name in names)
                 assert not any(
                     "reshape_and_cache_flash_kernel" in name for name in names
                 )
-                if all(fp8_draft):
-                    assert any("_fp8_gemv_kernel" in name for name in names)
-                    assert any("_concat_fp8_gemm_kernel" in name for name in names)
+                if weight_dtype == "fp8":
+                    assert any(
+                        "_fp8_gemv_kernel" in name or "_fp8_gemm_kernel" in name
+                        for name in names
+                    )
+                else:
+                    assert any(
+                        "_fp8_gemv_kernel" in name or "_bf16_gemm_kernel" in name
+                        for name in names
+                    )
+                assert any("_concat_fp8_gemm_kernel" in name for name in names)
     for generated in outputs:
         assert len(generated) == 3
         for text, expected in zip(generated, (56, 56, 27)):

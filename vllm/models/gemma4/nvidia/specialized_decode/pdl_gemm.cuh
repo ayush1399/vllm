@@ -25,6 +25,7 @@
 #include "scheduler.cuh"
 #include "tma_utils.cuh"
 #include "utils.cuh"
+#include "bf16_mma.cuh"
 
 namespace deep_gemm {
 template <uint32_t kNumTMAThreads, uint32_t kNumMathThreadsPerGroup>
@@ -72,7 +73,8 @@ template <uint32_t SHAPE_M, uint32_t SHAPE_K, uint32_t BLOCK_M,
           uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t kNumGroups,
           uint32_t kNumStages, uint32_t kNumTMAThreads,
           uint32_t kNumMathThreadsPerGroup, uint32_t kNumTMAMulticast,
-          typename SchedulerType, typename InputType, uint32_t FULL_K = SHAPE_K>
+          typename SchedulerType, typename InputType, uint32_t FULL_K = SHAPE_K,
+          bool BF16 = false>
 __global__ void __launch_bounds__(
     get_num_threads_per_sm<kNumTMAThreads, kNumMathThreadsPerGroup>(BLOCK_M), 1)
     gemma4_pdl_gemm_kernel(
@@ -87,12 +89,13 @@ __global__ void __launch_bounds__(
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or \
     defined(__CLION_IDE__)
   // Scaling checks
-  DG_STATIC_ASSERT(BLOCK_K == 128, "Only support per-128-channel FP8 scaling");
+  DG_STATIC_ASSERT(BLOCK_K == (BF16 ? 64 : 128), "Invalid Gemma4 K tile");
   DG_STATIC_ASSERT(ceil_div(BLOCK_M, BLOCK_K) == 1,
                    "Too much A scales in a single block");
 
   // Types
-  using WGMMA = typename FP8MMASelector<BLOCK_N>::type;
+  using WGMMA = typename Gemma4MMASelector<BLOCK_N, BF16>::type;
+  using Element = std::conditional_t<BF16, __nv_bfloat16, __nv_fp8_e4m3>;
   using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
   // Shared memory
@@ -101,17 +104,18 @@ __global__ void __launch_bounds__(
   static constexpr uint32_t SMEM_D_SIZE =
       BLOCK_N * BLOCK_M * sizeof(__nv_bfloat16);
   static constexpr uint32_t SMEM_A_SIZE_PER_STAGE =
-      BLOCK_M * BLOCK_K * sizeof(__nv_fp8_e4m3);
+      BLOCK_M * BLOCK_K * sizeof(Element);
   static constexpr uint32_t SMEM_B_SIZE_PER_STAGE =
-      BLOCK_N * BLOCK_K * sizeof(__nv_fp8_e4m3);
+      BLOCK_N * BLOCK_K * sizeof(Element);
   static constexpr uint32_t SMEM_SCALES_B_SIZE_PER_STAGE =
-      BLOCK_N * sizeof(float);  // B matrix (act) scales
+      BF16 ? 0 : BLOCK_N * sizeof(float);  // B matrix (act) scales
   static constexpr uint32_t SMEM_SCALES_B_SIZE_PER_STAGE_PADDED =
-      ceil_div<uint32_t>(BLOCK_N * sizeof(float), 128) *
+      ceil_div<uint32_t>(SMEM_SCALES_B_SIZE_PER_STAGE, 128) *
       128;  // B matrix (act) scales, 128B aligned
   static constexpr uint32_t SHAPE_K_SCALES = ceil_div(SHAPE_K, BLOCK_K);
   static constexpr uint32_t SMEM_SCALES_A_SIZE =
-      ceil_div<uint32_t>(SHAPE_K_SCALES * sizeof(float), sizeof(Barrier)) *
+      ceil_div<uint32_t>((BF16 ? 0 : SHAPE_K_SCALES * sizeof(float)),
+                         sizeof(Barrier)) *
       sizeof(Barrier);  // renamed to A (weight)
 
   // Configs
@@ -129,8 +133,9 @@ __global__ void __launch_bounds__(
         reinterpret_cast<cute::TmaDescriptor const*>(&tensor_map_a));
     cute::prefetch_tma_descriptor(
         reinterpret_cast<cute::TmaDescriptor const*>(&tensor_map_b));
-    cute::prefetch_tma_descriptor(
-        reinterpret_cast<cute::TmaDescriptor const*>(&tensor_map_scales_b));
+    if constexpr (!BF16)
+      cute::prefetch_tma_descriptor(
+          reinterpret_cast<cute::TmaDescriptor const*>(&tensor_map_scales_b));
     cute::prefetch_tma_descriptor(
         reinterpret_cast<cute::TmaDescriptor const*>(&tensor_map_d));
   }
@@ -143,10 +148,10 @@ __global__ void __launch_bounds__(
 
   // Data on shared memory
   auto smem_d = reinterpret_cast<__nv_bfloat16*>(smem_buffer);
-  __nv_fp8_e4m3* smem_a[kNumStages];  // weight
-  __nv_fp8_e4m3* smem_b[kNumStages];  // act
-  float* smem_scales_b[kNumStages];   // act scales
-  float* smem_scales_a;               // weight scales
+  Element* smem_a[kNumStages];       // weight
+  Element* smem_b[kNumStages];       // act
+  float* smem_scales_b[kNumStages];  // act scales
+  float* smem_scales_a;              // weight scales
 
   // TMA Barrier for both divisible and non-divisible cases
   Barrier* full_barriers[kNumStages];
@@ -155,11 +160,11 @@ __global__ void __launch_bounds__(
   // Fill shared memory pointers
   #pragma unroll
   for (int i = 0; i < kNumStages; ++i) {
-    smem_a[i] = reinterpret_cast<__nv_fp8_e4m3*>(smem_buffer + SMEM_D_SIZE +
-                                                 i * SMEM_A_SIZE_PER_STAGE);
-    smem_b[i] = reinterpret_cast<__nv_fp8_e4m3*>(
-        smem_buffer + SMEM_D_SIZE + kNumStages * SMEM_A_SIZE_PER_STAGE +
-        i * SMEM_B_SIZE_PER_STAGE);
+    smem_a[i] = reinterpret_cast<Element*>(smem_buffer + SMEM_D_SIZE +
+                                           i * SMEM_A_SIZE_PER_STAGE);
+    smem_b[i] = reinterpret_cast<Element*>(smem_buffer + SMEM_D_SIZE +
+                                           kNumStages * SMEM_A_SIZE_PER_STAGE +
+                                           i * SMEM_B_SIZE_PER_STAGE);
     smem_scales_b[i] = reinterpret_cast<float*>(
         smem_buffer + SMEM_D_SIZE +
         kNumStages * (SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE) +
@@ -261,8 +266,10 @@ __global__ void __launch_bounds__(
                 smem_b[s], k_idx, scheduler.get_global_n_idx(n_block_idx));
 
             // Issue TMA scales_b (act scales) for B matrix
-            if constexpr (SchedulerType::gemm_type ==
-                          GemmType::GroupedWithOffset) {
+            if constexpr (BF16) {
+              // BF16 inputs do not have activation scales.
+            } else if constexpr (SchedulerType::gemm_type ==
+                                 GemmType::GroupedWithOffset) {
               tma_copy<kNumTMAMulticast>(
                   &tensor_map_scales_b,
                   reinterpret_cast<uint64_t*>(&full_barrier), smem_scales_b[s],
@@ -319,20 +326,22 @@ __global__ void __launch_bounds__(
       uint32_t num_scales_a = SHAPE_K_SCALES;
 
       // Load A scales with math warp-groups (weight scales)
-      if (threadIdx.x >= 32) {
-        auto num_previous_lines = scheduler.get_global_scales_a_idx(
-            ceil_div(SHAPE_M, BLOCK_K), 0, 0, n_block_idx);
-        auto local_scales_a =
-            scales_a +
-            (num_previous_lines + ((m_block_idx * BLOCK_M) / BLOCK_K)) *
-                (FULL_K / BLOCK_K) +
-            blockIdx.y * SHAPE_K_SCALES;
+      if constexpr (!BF16) {
+        if (threadIdx.x >= 32) {
+          auto num_previous_lines = scheduler.get_global_scales_a_idx(
+              ceil_div(SHAPE_M, BLOCK_K), 0, 0, n_block_idx);
+          auto local_scales_a =
+              scales_a +
+              (num_previous_lines + ((m_block_idx * BLOCK_M) / BLOCK_K)) *
+                  (FULL_K / BLOCK_K) +
+              blockIdx.y * SHAPE_K_SCALES;
   #pragma unroll
-        for (uint32_t i = threadIdx.x - 32; i < num_scales_a;
-             i += kNumMathThreads - 32)
-          st_shared(smem_scales_a + i, __ldg(local_scales_a + i));
+          for (uint32_t i = threadIdx.x - 32; i < num_scales_a;
+               i += kNumMathThreads - 32)
+            st_shared(smem_scales_a + i, __ldg(local_scales_a + i));
+        }
+        cutlass::arch::NamedBarrier(kNumMathThreads).sync();
       }
-      cutlass::arch::NamedBarrier(kNumMathThreads).sync();
 
       // Accumulation for WGMMA or CUDA promotion
       float accum[WGMMA::kNumAccum], final_accum[WGMMA::kNumAccum] = {0};
@@ -360,7 +369,9 @@ __global__ void __launch_bounds__(
   #pragma unroll
         for (int s = 0; s < kNumInnerStages; ++s) {
           // Read weight scales (A scales)
-          float scale_a_0 = ld_shared(smem_scales_a + k_iter * kNumStages + s);
+          float scale_a_0 = 0;
+          if constexpr (!BF16)
+            scale_a_0 = ld_shared(smem_scales_a + k_iter * kNumStages + s);
 
           // Wait TMA arrivals
           full_barriers[s]->wait(
@@ -373,7 +384,7 @@ __global__ void __launch_bounds__(
           float scale_0_0[WGMMA::kNumAccum / 4],
               scale_0_1[WGMMA::kNumAccum / 4];
   #pragma unroll
-          for (int i = 0; i < WGMMA::kNumAccum / 4; ++i) {
+          for (int i = 0; !BF16 && i < WGMMA::kNumAccum / 4; ++i) {
             float2 scale_b = ld_shared(reinterpret_cast<const float2*>(
                 smem_scales_b[s] + i * 8 + scale_offset));
             scale_0_0[i] = scale_a_0 * scale_b.x;
@@ -383,19 +394,19 @@ __global__ void __launch_bounds__(
   // Commit WGMMA instructions
   #pragma unroll
           for (int i = 0; i < WGMMA::kNumAccum; ++i)
-            warpgroup_fence_operand(accum[i]);
+            warpgroup_fence_operand(BF16 ? final_accum[i] : accum[i]);
           warpgroup_arrive();
   #pragma unroll
           for (int k = 0; k < BLOCK_K / WGMMA::K; ++k) {
             auto desc_a = make_smem_desc(
                 smem_a[s] + math_wg_idx * WGMMA::M * BLOCK_K + k * WGMMA::K, 1);
             auto desc_b = make_smem_desc(smem_b[s] + k * WGMMA::K, 1);
-            WGMMA::wgmma(desc_a, desc_b, accum, k);
+            WGMMA::wgmma(desc_a, desc_b, BF16 ? final_accum : accum, BF16 || k);
           }
           warpgroup_commit_batch();
   #pragma unroll
           for (int i = 0; i < WGMMA::kNumAccum; ++i)
-            warpgroup_fence_operand(accum[i]);
+            warpgroup_fence_operand(BF16 ? final_accum[i] : accum[i]);
           warpgroup_wait<0>();
 
           // Notify barrier arrival
@@ -403,7 +414,7 @@ __global__ void __launch_bounds__(
 
   // Promote with scales
   #pragma unroll
-          for (int i = 0; i < WGMMA::kNumAccum / 4; ++i) {
+          for (int i = 0; !BF16 && i < WGMMA::kNumAccum / 4; ++i) {
             final_accum[i * 4 + 0] += scale_0_0[i] * accum[i * 4 + 0];
             final_accum[i * 4 + 1] += scale_0_1[i] * accum[i * 4 + 1];
             final_accum[i * 4 + 2] += scale_0_0[i] * accum[i * 4 + 2];

@@ -653,7 +653,8 @@ def test_gemma4_full_chain_native_stream_and_outputs(num_tokens, mode):
 )
 @pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 8, 12, 16, 20, 31, 32])
 @pytest.mark.parametrize("mode", [0, 1, 2, 5])
-def test_gemma4_full_chain_adapter_raw_boundary_and_fake(num_tokens, mode):
+@pytest.mark.parametrize("quantize", [False, True])
+def test_gemma4_full_chain_adapter_raw_boundary_and_fake(num_tokens, mode, quantize):
     from vllm.models.gemma4.nvidia.specialized_decode.full_chain import fake, full_chain
 
     x = torch.zeros((num_tokens, 5376), device="cuda", dtype=torch.bfloat16)
@@ -662,7 +663,7 @@ def test_gemma4_full_chain_adapter_raw_boundary_and_fake(num_tokens, mode):
     )
     weight = torch.ones(5376, device="cuda", dtype=torch.bfloat16)
     scalar = torch.tensor([0.5], device="cuda", dtype=torch.bfloat16)
-    args = (x, residual, weight, weight, scalar, mode, EPS)
+    args = (x, residual, weight, weight, scalar, mode, EPS, False, quantize)
     carry, output, scales = full_chain(*args)
     fake_outputs = fake(*args)
     for actual, abstract in zip((carry, output, scales), fake_outputs):
@@ -678,12 +679,15 @@ def test_gemma4_full_chain_adapter_raw_boundary_and_fake(num_tokens, mode):
         assert torch.equal(output, torch.ones_like(x))
     else:
         assert torch.all(carry == (1 if mode == 2 else 2))
-        expected_scale = 1 / 448 if num_tokens < 32 else 1 / 256
-        expected_q = 448 if num_tokens < 32 else 256
-        assert torch.all(scales == expected_scale)
-        assert torch.all(output.float() == expected_q)
+        if quantize:
+            expected_scale = 1 / 448 if num_tokens < 32 else 1 / 256
+            expected_q = 448 if num_tokens < 32 else 256
+            assert torch.all(scales == expected_scale)
+            assert torch.all(output.float() == expected_q)
+        else:
+            assert torch.equal(output, torch.ones_like(x))
 
-    if num_tokens < 32 and mode != 5:
+    if mode != 5 and (not quantize or num_tokens < 32):
         from flashinfer.gemm.gemm_base import get_fp8_blockscale_gemm_runner_sm90
 
         torch.manual_seed(123)
@@ -706,13 +710,17 @@ def test_gemma4_full_chain_adapter_raw_boundary_and_fake(num_tokens, mode):
             6 if mode == 2 else mode + 3,
             EPS,
         )
-        get_fp8_blockscale_gemm_runner_sm90().fp8_quantize_1x128(
-            normalized, expected_q, storage, False
-        )
+        if quantize:
+            get_fp8_blockscale_gemm_runner_sm90().fp8_quantize_1x128(
+                normalized, expected_q, storage, False
+            )
+        else:
+            expected_q = normalized
         actual_carry, actual_q, actual_scales = full_chain(*args)
         assert torch.equal(actual_carry, expected_carry)
         assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-        assert torch.equal(actual_scales, storage[:, :num_tokens].t())
+        if quantize:
+            assert torch.equal(actual_scales, storage[:, :num_tokens].t())
 
 
 @pytest.mark.skipif(
@@ -777,9 +785,12 @@ def test_gemma4_full_chain_rejects_zero_rows_in_fake():
 )
 @pytest.mark.parametrize("num_tokens", [5, 20, 128, 4096])
 @pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("quantize", [False, True])
 @torch.inference_mode()
-def test_gemma4_compact_carry_preserves_full_precision_statistics(num_tokens, mode):
-    """Compact only an already rounded carry, retaining identical FP8 and scales."""
+def test_gemma4_compact_carry_preserves_full_precision_statistics(
+    num_tokens, mode, quantize
+):
+    """Compact an already rounded carry, retaining identical activations/statistics."""
     from vllm.models.gemma4.nvidia.specialized_decode.full_chain import full_chain
 
     torch.manual_seed(714)
@@ -790,17 +801,20 @@ def test_gemma4_compact_carry_preserves_full_precision_statistics(num_tokens, mo
     pre = torch.randn_like(post)
     scalar = torch.full((1,), 0.875, device="cuda", dtype=torch.bfloat16)
     graph = torch.cuda.CUDAGraph()
-    full_chain(x, residual, post, pre, scalar, mode, 1e-6, True)
+    full_chain(x, residual, post, pre, scalar, mode, 1e-6, True, quantize)
     with torch.cuda.graph(graph):
-        carry, q, scales = full_chain(x, residual, post, pre, scalar, mode, 1e-6, True)
+        carry, q, scales = full_chain(
+            x, residual, post, pre, scalar, mode, 1e-6, True, quantize
+        )
     for _ in range(3):
         x.normal_()
         residual.normal_()
         graph.replay()
         expected, expected_q, expected_scales = full_chain(
-            x, residual.float(), post, pre, scalar, mode, 1e-6
+            x, residual.float(), post, pre, scalar, mode, 1e-6, False, quantize
         )
         assert carry.dtype == (torch.bfloat16 if mode == 2 else torch.float32)
         assert torch.equal(carry.float(), expected)
         assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
-        assert torch.equal(scales, expected_scales)
+        if quantize:
+            assert torch.equal(scales, expected_scales)

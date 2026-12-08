@@ -11,24 +11,31 @@ extern "C" int launch_chain(const void* x, const void* residual,
                             int elements_per_thread, float eps, void* stream,
                             int mode, const void* scalar) {
   if (rows <= 0 || mode < 0 || mode > 19 ||
-      (mode > 9 && mode != 11 && mode != 12 && mode != 18 && mode != 19) ||
-      ((mode % 3 == 2 || mode == 6 || mode == 9 || mode == 12 || mode == 19) &&
+      (mode > 9 && mode != 11 && mode != 12 && mode != 14 && mode != 16 &&
+       mode != 18 && mode != 19) ||
+      ((mode % 3 == 2 || mode == 6 || mode == 9 || mode == 12 || mode == 16 ||
+        mode == 19) &&
        !scalar))
     return int(cudaErrorInvalidValue);
   const int pitch = (rows + 3) / 4 * 4;
-#define RUN(E, F, S, Q, I, C, R, B)                                            \
-  chain<E, F, S, Q, I, C, R, false, B><<<rows, ((H / E + 31) / 32 * 32), 0,    \
-                                         static_cast<cudaStream_t>(stream)>>>( \
-      static_cast<const __nv_bfloat16*>(x), residual,                          \
-      static_cast<const __nv_bfloat16*>(post_weight),                          \
-      static_cast<const __nv_bfloat16*>(pre_weight),                           \
-      static_cast<float*>(residual_out), q, static_cast<float*>(scales),       \
-      pitch, eps, static_cast<const __nv_bfloat16*>(scalar))
+#define RUN(E, F, S, Q, I, C, R, B)                                          \
+  chain<E, F, S, Q, I, C, R, !Q && C, B>                                     \
+      <<<rows, ((H / E + 31) / 32 * 32), 0,                                  \
+         static_cast<cudaStream_t>(stream)>>>(                               \
+          static_cast<const __nv_bfloat16*>(x), residual,                    \
+          static_cast<const __nv_bfloat16*>(post_weight),                    \
+          static_cast<const __nv_bfloat16*>(pre_weight),                     \
+          static_cast<float*>(residual_out), q, static_cast<float*>(scales), \
+          pitch, eps, static_cast<const __nv_bfloat16*>(scalar))
 #define SELECT(E)                                           \
   if (mode == 11) {                                         \
     RUN(E, false, false, true, false, true, false, true);   \
   } else if (mode == 12) {                                  \
     RUN(E, true, true, true, true, true, false, true);      \
+  } else if (mode == 14) {                                  \
+    RUN(E, false, false, false, false, true, false, true);  \
+  } else if (mode == 16) {                                  \
+    RUN(E, true, true, false, true, true, false, true);     \
   } else if (mode == 18) {                                  \
     RUN(E, false, false, true, false, true, true, true);    \
   } else if (mode == 19) {                                  \
@@ -83,7 +90,7 @@ void gemma4_full_chain_out(torch::stable::Tensor const& input,
   STD_TORCH_CHECK(rows > 0 && rows <= std::numeric_limits<int>::max() / H,
                   "Gemma4 rows must be positive and fit kernel indexing");
   STD_TORCH_CHECK((mode >= 0 && mode <= 9) || mode == 11 || mode == 12 ||
-                      mode == 18 || mode == 19,
+                      mode == 14 || mode == 16 || mode == 18 || mode == 19,
                   "Invalid Gemma4 native mode");
   STD_TORCH_CHECK(epsilon == 1e-6, "Gemma4 epsilon must be 1e-6");
   STD_TORCH_CHECK(input.device().is_cuda(), "Gemma4 input must be CUDA");
@@ -108,8 +115,8 @@ void gemma4_full_chain_out(torch::stable::Tensor const& input,
           pre_weight.dim() == 1 && pre_weight.numel() == H &&
           scalar.numel() == 1,
       "Gemma4 weights must have shape [5376] and scalar one element");
-  bool const bf16_residual =
-      mode == 0 || mode == 3 || mode == 7 || mode == 11 || mode == 18;
+  bool const bf16_residual = mode == 0 || mode == 3 || mode == 7 ||
+                             mode == 11 || mode == 14 || mode == 18;
   STD_TORCH_CHECK(
       residual.dim() == 2 && residual.size(0) == rows &&
           residual.size(1) == H &&
@@ -117,13 +124,14 @@ void gemma4_full_chain_out(torch::stable::Tensor const& input,
               (bf16_residual ? ScalarType::BFloat16 : ScalarType::Float),
       "Gemma4 residual has wrong shape or mode-specific dtype");
   STD_TORCH_CHECK(
-      carry.scalar_type() == ((mode == 12 || mode == 19) ? ScalarType::BFloat16
-                                                         : ScalarType::Float) &&
+      carry.scalar_type() == ((mode == 12 || mode == 16 || mode == 19)
+                                  ? ScalarType::BFloat16
+                                  : ScalarType::Float) &&
           ((mode == 5 && carry.dim() == 1 && carry.numel() == 0) ||
            (mode != 5 && carry.dim() == 2 && carry.size(0) == rows &&
             carry.size(1) == H)),
       "Gemma4 carry must be FP32 [M, 5376], or empty for mode 5");
-  bool const quantized = mode <= 2 || mode >= 7;
+  bool const quantized = mode <= 2 || (mode >= 7 && mode != 14 && mode != 16);
   STD_TORCH_CHECK(
       output.dim() == 2 && output.size(0) == rows && output.size(1) == H &&
           output.scalar_type() ==
@@ -185,4 +193,5 @@ void gemma4_full_chain_out(torch::stable::Tensor const& input,
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("gemma4_full_chain_out", TORCH_BOX(&gemma4_full_chain_out));
+  m.impl("gemma4_bf16_full_chain_out", TORCH_BOX(&gemma4_full_chain_out));
 }

@@ -17,6 +17,7 @@ from vllm.model_executor.models.gemma4 import Gemma4MLP
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from . import linear as _linear  # noqa: F401
+from .linear import row_projection
 from .norm import preserve_bf16_intermediates
 
 
@@ -78,11 +79,11 @@ direct_register_custom_op(
 
 
 class SpecializedGemma4MLP(Gemma4MLP):
-    def forward(self, x):
+    def forward(self, x, partial_output=False):
         gate_up, _ = self.gate_up_proj(x)
-        return self.forward_gate_up(gate_up)
+        return self.forward_gate_up(gate_up, partial_output)
 
-    def forward_gate_up(self, gate_up):
+    def forward_gate_up(self, gate_up, partial_output=False):
         if (
             gate_up.ndim == 2
             and gate_up.dtype == torch.bfloat16
@@ -104,7 +105,11 @@ class SpecializedGemma4MLP(Gemma4MLP):
                 or self.act_fn._enforce_enable
                 or preserve_bf16_intermediates(),
             )
-            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+            if (
+                not partial_output
+                and self.down_proj.reduce_results
+                and self.down_proj.tp_size > 1
+            ):
                 output = tensor_model_parallel_all_reduce(output)
             return output
-        return self.down_proj(self.act_fn(gate_up))[0]
+        return row_projection(self.down_proj, self.act_fn(gate_up), not partial_output)

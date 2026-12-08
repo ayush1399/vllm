@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Real-checkpoint Gemma4 MTP FP8 fused-kernel correctness and CUPTI timing."""
+"""Real-checkpoint Gemma4 MTP fused-kernel correctness and CUPTI timing."""
 
 import argparse
 import hashlib
@@ -21,6 +21,8 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     deepgemm_post_process_fp8_weight_block,
 )
 from vllm.models.gemma4.nvidia.specialized_decode.mtp_kernels import (
+    bf16_gemv,
+    concat_bf16_gemm,
     concat_fp8_gemm,
     fp8_gemv,
 )
@@ -37,7 +39,7 @@ def load_tensor(model, name):
         return reader.get_tensor(name)
 
 
-def load_projection(model, kind, rank):
+def load_projection(model, kind, rank, tp_size, weight_dtype):
     def parameter(prefix, suffix, n=None, k=None):
         n = slice(None) if n is None else n
         k = slice(None) if k is None else k
@@ -50,43 +52,60 @@ def load_projection(model, kind, rank):
     if kind == "pre":
         prefix = "pre_projection"
         weight = load_tensor(model, prefix + ".weight")
-        scales = load_tensor(model, prefix + ".weight_scale")
+        scales = (
+            load_tensor(model, prefix + ".weight_scale")
+            if weight_dtype == "fp8"
+            else None
+        )
     else:
         layer = 3 if kind.startswith("global") else 0
         base = f"model.layers.{layer}"
         if kind == "gate_up":
-            ns = slice(rank * 1024, (rank + 1) * 1024)
+            width = 8192 // tp_size
+            ns = slice(rank * width, (rank + 1) * width)
             weight = torch.cat(
                 [
                     parameter(f"{base}.mlp.{p}_proj", "weight", n=ns)
                     for p in ("gate", "up")
                 ]
             )
-            scales = torch.cat(
-                [
-                    parameter(f"{base}.mlp.{p}_proj", "weight_scale", n=ns)
-                    for p in ("gate", "up")
-                ]
+            scales = (
+                torch.cat(
+                    [
+                        parameter(f"{base}.mlp.{p}_proj", "weight_scale", n=ns)
+                        for p in ("gate", "up")
+                    ]
+                )
+                if weight_dtype == "fp8"
+                else None
             )
             gamma = load_tensor(model, base + ".pre_feedforward_layernorm.weight")
         else:
             q = kind.endswith("q")
-            width = 2048 if kind.startswith("global") else 1024
+            width = (16384 if kind.startswith("global") else 8192) // tp_size
             prefix = f"{base}.self_attn.{'q' if q else 'o'}_proj"
             if kind == "down":
                 prefix = base + ".mlp.down_proj"
             shard = slice(rank * width, (rank + 1) * width)
             ns, ks = (shard, slice(None)) if q else (slice(None), shard)
             weight = parameter(prefix, "weight", n=ns, k=ks)
-            scales = parameter(prefix, "weight_scale", n=ns, k=ks)
+            scales = (
+                parameter(prefix, "weight_scale", n=ns, k=ks)
+                if weight_dtype == "fp8"
+                else None
+            )
             if q:
                 gamma = load_tensor(model, base + ".input_layernorm.weight")
-    weight, scales = deepgemm_post_process_fp8_weight_block(
-        weight.cuda().contiguous(),
-        scales.cuda().float().contiguous(),
-        (128, 128),
-        use_e8m0=True,
-    )
+    weight = weight.cuda().contiguous()
+    if scales is not None:
+        weight, scales = deepgemm_post_process_fp8_weight_block(
+            weight,
+            scales.cuda().float().contiguous(),
+            (128, 128),
+            use_e8m0=True,
+        )
+    else:
+        assert weight.dtype == torch.bfloat16
     return weight, scales, gamma.cuda() if gamma is not None else None
 
 
@@ -95,7 +114,10 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 2, 3, 4, 5, 8, 20])
-    parser.add_argument("--ranks", type=int, nargs="+", default=[0, 7])
+    parser.add_argument("--ranks", type=int, nargs="+")
+    parser.add_argument("--tp-size", type=int, choices=[2, 4, 8], default=8)
+    parser.add_argument("--weight-dtype", choices=["fp8", "bf16"], default="fp8")
+    parser.add_argument("--cache-state", choices=["cold", "warm"], default="cold")
     parser.add_argument(
         "--kinds",
         nargs="+",
@@ -103,8 +125,10 @@ def main():
         choices=["q", "global_q", "gate_up", "o", "global_o", "down", "pre"],
     )
     args = parser.parse_args()
-    if any(not 0 <= rank < 8 for rank in args.ranks):
-        parser.error("TP8 shard ranks must be in 0..7")
+    if args.ranks is None:
+        args.ranks = [0, args.tp_size - 1]
+    if any(not 0 <= rank < args.tp_size for rank in args.ranks):
+        parser.error("Shard ranks must be smaller than --tp-size")
     warnings.filterwarnings("error", message=".*Falling back.*")
     torch.manual_seed(0)
     source = Path(__import__("vllm").__file__).resolve().parent
@@ -113,18 +137,25 @@ def main():
         "gpu": torch.cuda.get_device_name(),
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
+        "tp_size": args.tp_size,
+        "weight_dtype": args.weight_dtype,
         "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest(),
         "boundary": (
-            "BF16 input (plus RMSNorm or concatenation) through local FP8 GEMM; "
+            "BF16 input (plus RMSNorm or concatenation) through local projection; "
             "TP collectives excluded"
         ),
-        "timing": "CUPTI, CUDA graph, cold L2; alternating order, two rounds",
+        "cache_state": args.cache_state,
+        "timing": (
+            f"CUPTI, CUDA graph, {args.cache_state} L2; alternating order, two rounds"
+        ),
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for kind in args.kinds:
         for rank in [0] if kind == "pre" else args.ranks:
-            weight, scales, gamma = load_projection(args.model, kind, rank)
+            weight, scales, gamma = load_projection(
+                args.model, kind, rank, args.tp_size, args.weight_dtype
+            )
             n, k = weight.shape
             for m in args.rows:
                 if not 0 < m <= 20:
@@ -141,11 +172,17 @@ def main():
                     if gamma is not None:
                         values = torch.empty_like(x)
                         torch.ops._C.rms_norm(values, x, gamma, 1e-6)
+                    if scales is None:
+                        return torch.nn.functional.linear(values, weight)
                     return fp8_blockscale_gemm_sm90(
                         values, weight, weight_scale=scales, out_dtype=x.dtype
                     )
 
                 def fused(x=x, z=z, gamma=gamma, weight=weight, scales=scales):
+                    if scales is None:
+                        if z is not None:
+                            return concat_bf16_gemm(x, z, weight)
+                        return bf16_gemv(x, weight, gamma, 1e-6)
                     if z is not None:
                         return concat_fp8_gemm(x, z, weight, scales)
                     return fp8_gemv(x, weight, scales, gamma, 1e-6)
@@ -166,15 +203,15 @@ def main():
                                 dry_run_iters=10,
                                 repeat_iters=50,
                                 use_cuda_graph=True,
-                                cold_l2_cache=True,
+                                cold_l2_cache=args.cache_state == "cold",
                             )
                         )
                 native_us, fused_us = (
                     statistics.median(samples[a]) for a in ("native", "fused")
                 )
                 best_bytes = (
-                    weight.numel()
-                    + 4 * scales.numel()
+                    weight.numel() * weight.element_size()
+                    + (4 * scales.numel() if scales is not None else 0)
                     + 2 * (m * k + m * n)
                     + (2 * gamma.numel() if gamma is not None else 0)
                 )

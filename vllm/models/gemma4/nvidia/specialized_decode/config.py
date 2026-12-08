@@ -18,6 +18,19 @@ def pdl_enabled() -> bool:
     return enabled
 
 
+def fused_allreduce_enabled() -> bool:
+    config = get_current_vllm_config_or_none()
+    if config is None or not specialized_decode_enabled(config):
+        return False
+    extra = config.additional_config
+    enabled = (
+        extra.get("gemma4_fused_allreduce", False) if isinstance(extra, dict) else False
+    )
+    if not isinstance(enabled, bool):
+        raise ValueError("gemma4_fused_allreduce must be a boolean")
+    return enabled
+
+
 def specialized_decode_enabled(
     vllm_config: VllmConfig | None = None, *, validate: bool = False
 ) -> bool:
@@ -56,19 +69,32 @@ def unsupported(vllm_config: VllmConfig) -> str | None:
     spec = vllm_config.speculative_config
     checks = (
         (not current_platform.is_device_capability(90), "GPUs other than SM90"),
-        (parallel.tensor_parallel_size != 8, "tensor parallel sizes other than 8"),
+        (
+            parallel.tensor_parallel_size not in (2, 4, 8),
+            "tensor parallel sizes other than 2, 4 or 8",
+        ),
         (parallel.pipeline_parallel_size != 1, "pipeline parallelism"),
         (vllm_config.lora_config is not None, "LoRA"),
         (envs.VLLM_BATCH_INVARIANT, "batch invariant execution"),
         (model.dtype != torch.bfloat16, "activation dtypes other than bfloat16"),
-        (vllm_config.quant_config is None, "unquantized target weights"),
-        (not envs.VLLM_USE_DEEP_GEMM_E8M0, "DeepGEMM without UE8M0 scales"),
-        (not envs.VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER, "disabled FlashInfer GEMMs"),
         (
-            not is_flashinfer_fp8_blockscale_gemm_supported(),
+            vllm_config.quant_config is not None and not envs.VLLM_USE_DEEP_GEMM_E8M0,
+            "DeepGEMM without UE8M0 scales",
+        ),
+        (
+            vllm_config.quant_config is not None
+            and not envs.VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER,
+            "disabled FlashInfer GEMMs",
+        ),
+        (
+            vllm_config.quant_config is not None
+            and not is_flashinfer_fp8_blockscale_gemm_supported(),
             "unavailable FlashInfer blockscale GEMMs",
         ),
-        (not native_available(), "a build without the Gemma4 CUDA producer"),
+        (
+            not native_available(require_bf16=vllm_config.quant_config is None),
+            "a build without the required Gemma4 CUDA producer",
+        ),
         (
             text.hidden_size != 5376 or text.num_hidden_layers != 60,
             "targets other than Gemma4 31B",

@@ -17,9 +17,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
+# Gemma4 31B sliding/global QKV and gate/up output shards at TP8/4/2.
+QKV_OUTPUT_SIZES = (2048, 3072, 4096, 5120, 8192, 10240)
+PDL_OUTPUT_SIZES = (*QKV_OUTPUT_SIZES, 5376, 10752, 21504)
+
 
 @functools.cache
-def _library():
+def _load_library(source_file: str, prefix: str):
     from torch.utils.cpp_extension import load
 
     spec = importlib.util.find_spec("flashinfer")
@@ -29,7 +33,13 @@ def _library():
     headers = data / "csrc/nv_internal/tensorrt_llm/deep_gemm"
     source = Path(__file__).parent
     paths = [
-        source / name for name in ("pdl_driver.cu", "pdl_gemm.cuh", "full_chain.cuh")
+        source / name
+        for name in (
+            source_file,
+            "pdl_gemm.cuh",
+            "full_chain.cuh",
+            "bf16_mma.cuh",
+        )
     ]
     paths += [
         headers / name
@@ -39,12 +49,12 @@ def _library():
     for path in paths:
         digest.update(path.read_bytes())
     digest.update(torch.__version__.encode())
-    name = "gemma4_pdl_" + digest.hexdigest()[:16]
+    name = prefix + "_" + digest.hexdigest()[:16]
     build = Path(envs.VLLM_CACHE_ROOT) / "gemma4_pdl" / name
     build.mkdir(parents=True, exist_ok=True)
     library = load(
         name=name,
-        sources=[str(source / "pdl_driver.cu")],
+        sources=[str(source / source_file)],
         extra_include_paths=[str(headers), str(data / "cutlass/include")],
         extra_cuda_cflags=[
             "-O3",
@@ -57,7 +67,12 @@ def _library():
         build_directory=str(build),
         is_python_module=False,
     )
-    lib = ctypes.CDLL(library)
+    return ctypes.CDLL(library)
+
+
+@functools.cache
+def _library():
+    lib = _load_library("pdl_driver.cu", "gemma4_pdl")
     pointer, integer = ctypes.c_void_p, ctypes.c_int
     lib.initialize_pdl.argtypes = []
     lib.initialize_pdl.restype = integer
@@ -65,6 +80,17 @@ def _library():
     lib.launch_norm_gemm.restype = integer
     lib.launch_norm_gemm_split.argtypes = lib.launch_norm_gemm.argtypes
     lib.launch_norm_gemm_split.restype = integer
+    return lib
+
+
+@functools.cache
+def _bf16_library():
+    lib = _load_library("bf16_driver.cu", "gemma4_bf16_pdl")
+    pointer, integer = ctypes.c_void_p, ctypes.c_int
+    lib.initialize_bf16_pdl.argtypes = []
+    lib.initialize_bf16_pdl.restype = integer
+    lib.launch_bf16_projection.argtypes = [pointer] * 3 + [integer] * 4 + [pointer]
+    lib.launch_bf16_projection.restype = integer
     return lib
 
 
@@ -100,6 +126,7 @@ def _norm_gemm(
     mode: int,
     compact_carry: bool = False,
     split_k: int = 1,
+    all_reduce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from .full_chain import allocate, full_chain
 
@@ -108,7 +135,7 @@ def _norm_gemm(
         raise ValueError("Gemma4 split K must be one or six")
     if rows <= 0 or hidden != 5376 or mode not in (0, 1, 2):
         raise ValueError("Gemma4 PDL requires positive rows, H5376 and mode 0/1/2")
-    if weight.shape not in ((5376, 5376), (2048, 5376)):
+    if weight.shape[1:] != (5376,) or weight.shape[0] not in PDL_OUTPUT_SIZES:
         raise ValueError("Unsupported Gemma4 PDL projection")
     tensors = (x, residual, post, pre, scalar, weight, weight_scale)
     if any(t.device != x.device or not t.is_contiguous() for t in tensors):
@@ -137,7 +164,15 @@ def _norm_gemm(
         raise ValueError("Invalid Gemma4 PDL normalization or block-scale inputs")
     if rows >= 32:
         carry, data, scales = full_chain(
-            x, residual, post, pre, scalar, mode, 1e-6, compact_carry
+            x,
+            residual,
+            post,
+            pre,
+            scalar,
+            mode,
+            1e-6,
+            compact_carry,
+            all_reduce=all_reduce,
         )
         out = torch.ops.vllm.flashinfer_deepgemm_blockscale_gemm_fp8_input(
             data,
@@ -148,34 +183,51 @@ def _norm_gemm(
         return carry, out
     if not initialize(x.device):
         raise RuntimeError("Gemma4 PDL was not initialized")
-    carry, data, scales = allocate(x, mode, compact_carry)
-    use_split = split_k == 6 and rows <= 8 and weight.shape[0] == 2048
+    if all_reduce:
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        from .collective import normalize
+
+        normalized = normalize(
+            x, residual, post, pre, scalar, mode, compact_carry, True
+        )
+        if normalized is None:
+            x = tensor_model_parallel_all_reduce(x)
+            all_reduce = False
+        else:
+            carry, data, scales = normalized
+    if not all_reduce:
+        carry, data, scales = allocate(x, mode, compact_carry)
+    use_split = split_k == 6 and rows <= 8 and weight.shape[0] in QKV_OUTPUT_SIZES
     out = (
-        torch.empty((6, rows, 2048), device=x.device, dtype=torch.float32)
+        torch.empty((6, rows, weight.shape[0]), device=x.device, dtype=torch.float32)
         if use_split
         else torch.empty((rows, weight.shape[0]), device=x.device, dtype=x.dtype)
     )
     launch = (
         _library().launch_norm_gemm_split if use_split else _library().launch_norm_gemm
     )
+    pointers = [
+        t.data_ptr()
+        for t in (
+            x,
+            residual,
+            post,
+            pre,
+            scalar,
+            carry,
+            data,
+            scales,
+            weight,
+            weight_scale,
+            out,
+        )
+    ]
+    if all_reduce:
+        pointers[0] = 0
     with torch.accelerator.device_index(x.device.index):
         rc = launch(
-            *(
-                t.data_ptr()
-                for t in (
-                    x,
-                    residual,
-                    post,
-                    pre,
-                    scalar,
-                    carry,
-                    data,
-                    scales,
-                    weight,
-                    weight_scale,
-                    out,
-                )
-            ),
+            *pointers,
             rows,
             weight.shape[0],
             mode + 10 if compact_carry and mode in (1, 2) else mode,
@@ -197,18 +249,41 @@ def norm_gemm(
     weight_scale: torch.Tensor,
     mode: int,
     compact_carry: bool = False,
+    all_reduce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return _norm_gemm(
-        x, residual, post, pre, scalar, weight, weight_scale, mode, compact_carry
+        x,
+        residual,
+        post,
+        pre,
+        scalar,
+        weight,
+        weight_scale,
+        mode,
+        compact_carry,
+        all_reduce=all_reduce,
     )
 
 
 def norm_gemm_fake(
-    x, residual, post, pre, scalar, weight, weight_scale, mode, compact_carry=False
+    x,
+    residual,
+    post,
+    pre,
+    scalar,
+    weight,
+    weight_scale,
+    mode,
+    compact_carry=False,
+    all_reduce=False,
 ):
     from .full_chain import allocate
 
-    if mode not in (0, 1, 2) or weight.shape not in ((5376, 5376), (2048, 5376)):
+    if (
+        mode not in (0, 1, 2)
+        or weight.shape[1:] != (5376,)
+        or weight.shape[0] not in PDL_OUTPUT_SIZES
+    ):
         raise ValueError("Unsupported Gemma4 PDL mode or projection")
     carry, _, _ = allocate(x, mode, compact_carry)
     return carry, x.new_empty((x.shape[0], weight.shape[0]))
@@ -227,21 +302,45 @@ def norm_qkv_partials(
     weight_scale: torch.Tensor,
     mode: int,
     compact_carry: bool = False,
+    all_reduce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.shape[0] > 8 or weight.shape != (2048, 5376):
-        raise ValueError("QKV partitions require M1-8, N2048, K5376")
+    if (
+        not 0 < x.shape[0] <= 8
+        or weight.shape[1:] != (5376,)
+        or weight.shape[0] not in QKV_OUTPUT_SIZES
+    ):
+        raise ValueError("QKV partitions require M1-8 and a TP2/4/8 QKV projection")
     return _norm_gemm(
-        x, residual, post, pre, scalar, weight, weight_scale, mode, compact_carry, 6
+        x,
+        residual,
+        post,
+        pre,
+        scalar,
+        weight,
+        weight_scale,
+        mode,
+        compact_carry,
+        6,
+        all_reduce,
     )
 
 
 def norm_qkv_partials_fake(
-    x, residual, post, pre, scalar, weight, weight_scale, mode, compact_carry=False
+    x,
+    residual,
+    post,
+    pre,
+    scalar,
+    weight,
+    weight_scale,
+    mode,
+    compact_carry=False,
+    all_reduce=False,
 ):
     from .full_chain import allocate
 
     carry, _, _ = allocate(x, mode, compact_carry)
-    return carry, x.new_empty((6, x.shape[0], 2048), dtype=torch.float32)
+    return carry, x.new_empty((6, x.shape[0], weight.shape[0]), dtype=torch.float32)
 
 
 direct_register_custom_op(

@@ -980,6 +980,46 @@ class VllmBackend:
         # Configure the (nominally post-grad) pass manager
         self.pass_manager.configure(self.vllm_config)
 
+        additional = self.vllm_config.additional_config
+        if (
+            self.prefix == "backbone"
+            and isinstance(additional, dict)
+            and additional.get("gemma4_collective_range_guard")
+        ):
+            from vllm.compilation.passes.inductor_pass import CallableInductorPass
+            from vllm.models.gemma4.nvidia.specialized_decode.collective_range import (
+                collective_guard_ranges,
+                expose_oversize_collectives,
+            )
+
+            if (guard := collective_guard_ranges(self.vllm_config)) is not None:
+                _, protected_rows = guard
+                self.pass_manager.add(
+                    CallableInductorPass(
+                        partial(
+                            expose_oversize_collectives, protected_rows=protected_rows
+                        ),
+                        uuid=CallableInductorPass.hash_source(
+                            expose_oversize_collectives, repr(protected_rows)
+                        ),
+                    )
+                )
+
+        if (
+            self.prefix == "eagle_head"
+            and isinstance(additional, dict)
+            and additional.get("gemma4_cached_draft_zero")
+        ):
+            from vllm.models.gemma4.nvidia.specialized_decode.draft_zero import (
+                CachedZeroPostPass,
+                enabled,
+            )
+
+            if enabled(self.vllm_config):
+                self.pass_manager.fix_functionalization = CachedZeroPostPass(
+                    self.pass_manager.fix_functionalization
+                )
+
         # Post-grad custom passes are run using the post_grad_custom_post_pass
         # hook. If a pass for that hook exists, add it to the pass manager.
         if self.pass_key in self.inductor_config:

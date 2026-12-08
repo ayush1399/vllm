@@ -11,6 +11,7 @@ from vllm.model_executor.models.gemma4 import Gemma4Attention
 from vllm.model_executor.models.gemma4_mtp import Gemma4MTPAttention
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from .linear import row_projection
 from .norm import preserve_bf16_intermediates
 
 
@@ -282,6 +283,7 @@ def norm_qkv_prep(
     head_dim: int,
     round_before_weight: bool,
     layer_name: str,
+    all_reduce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from .pdl import _norm_gemm
 
@@ -296,6 +298,7 @@ def norm_qkv_prep(
         2,
         True,
         6 if x.shape[0] <= 8 else 1,
+        all_reduce,
     )
     q = prepare_cached(
         qkv,
@@ -329,6 +332,7 @@ def norm_qkv_prep_fake(
     head_dim,
     round_before_weight,
     layer_name,
+    all_reduce=False,
 ):
     return x.new_empty(x.shape), x.new_empty((x.shape[0], q_heads * head_dim))
 
@@ -350,12 +354,19 @@ def can_prepare_cached(attention):
 
 class SpecializedGemma4Attention(Gemma4Attention):
     def forward(
-        self, positions, hidden_states, projected_qkv=None, prepared_q=None, **kwargs
+        self,
+        positions,
+        hidden_states,
+        projected_qkv=None,
+        prepared_q=None,
+        partial_output=False,
+        **kwargs,
     ):
         if prepared_q is not None:
-            return self.project_attention(prepared_q)
+            return self.project_attention(prepared_q, partial_output)
         if self.is_kv_shared_layer or not supported(self, positions):
             assert projected_qkv is None
+            assert not partial_output
             return super().forward(positions, hidden_states, **kwargs)
         qkv = (
             self.qkv_proj(hidden_states)[0] if projected_qkv is None else projected_qkv
@@ -374,11 +385,11 @@ class SpecializedGemma4Attention(Gemma4Attention):
                 and preserve_bf16_intermediates(),
                 self.attn.layer_name,
             )
-            return self.project_attention(q)
+            return self.project_attention(q, partial_output)
         q, k, v = prepare_attention(self, qkv, positions, self.num_kv_heads)
-        return self.o_proj(self.attn(q, k, v))[0]
+        return row_projection(self.o_proj, self.attn(q, k, v), not partial_output)
 
-    def project_attention(self, q):
+    def project_attention(self, q, partial_output=False):
         from vllm.model_executor.layers.fusion.quant_activation import (
             QuantizedActivation,
         )
@@ -395,8 +406,8 @@ class SpecializedGemma4Attention(Gemma4Attention):
                 orig_shape=data.shape,
                 quant_key=kFp8Dynamic128Sym,
             )
-            return self.o_proj(activation)[0]
-        return self.o_proj(self.attn(q, None, None))[0]
+            return row_projection(self.o_proj, activation, not partial_output)
+        return row_projection(self.o_proj, self.attn(q, None, None), not partial_output)
 
 
 class SpecializedGemma4MTPAttention(Gemma4MTPAttention):

@@ -42,18 +42,20 @@ their kernel compilation into startup instead of the first inference batches.
 
 ## Experimental Gemma4 producer fusion on Hopper
 
-`--additional-config '{"decode_backend":"latency_specialized"}'` enables an opt-in FP8-input
-producer/consumer path for the FlashInfer/DeepGEMM block-FP8 hybrid on SM90.
-It defaults to disabled. For dense Gemma4 31B with BF16 activations, group128
-FP8 weights and TP8, the full-chain path combines surrounding normalization,
-residual and scalar operations with activation quantization. Per-layer shape
-and quantization guards retain supported fallback paths.
+`--additional-config '{"decode_backend":"latency_specialized"}'` enables an opt-in
+producer/consumer path on SM90. It defaults to disabled. For dense Gemma4 31B
+with BF16 activations and TP2, TP4 or TP8, the full-chain path combines
+surrounding normalization, residual and scalar operations. With group128 FP8
+weights, it also produces quantized activations for the FlashInfer/DeepGEMM
+block-FP8 hybrid. Per-layer shape and quantization guards retain supported
+fallback paths.
 
 The default `decode_backend` value is `auto`, which uses the stock model.
 `latency_specialized` selects the NVIDIA implementation under
 `vllm/models/gemma4/nvidia/specialized_decode/`. It requires an SM90 GPU,
-TP8/PP1, the Gemma4 31B block-FP8 target, BF16 activations, FlashInfer blockscale
-GEMMs and `VLLM_USE_DEEP_GEMM_E8M0=1`. Unsupported deployments and unknown backend
+TP2/TP4/TP8 with PP1, the Gemma4 31B target and BF16 activations. FP8 targets also
+require FlashInfer blockscale GEMMs and `VLLM_USE_DEEP_GEMM_E8M0=1`.
+Unsupported deployments and unknown backend
 names raise a startup error. This setting replaces the experimental
 `VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER_FP8_INPUT` environment variable.
 
@@ -67,32 +69,48 @@ rejects a build without this implementation at startup. Small batches retain the
 hybrid's raw-scale FlashInfer path; larger batches use group128 UE8-rounded scales in the TMA-aligned layout.
 
 The target full-chain path also supports Gemma4 MTP with a separate assistant
-checkpoint. On the TP8 Gemma4 31B FP8 assistant path, small-row kernels fuse
+checkpoint. On the TP2/TP4/TP8 Gemma4 31B FP8 assistant path, small-row kernels fuse
 RMSNorm, raw FP8 activation quantization and Q/gate-up GEMVs, or quantization
-and O/down GEMVs. Batches above eight rows retain the existing GEMM path.
+and O/down GEMVs. Wider multi-row projections use tensor cores with eight
+K partitions and an FP32 reduction, sharing weights across rows. Batches
+above eight rows retain the existing GEMM path.
 The pre-projection fuses input concatenation, quantization and GEMM for up to
 20 rows. Its processed FP8 weights are replicated once after loading (about
 11 MiB extra per rank) to avoid gathering projected activations every draft step.
 Larger pre-projections retain the original sharded execution.
 
-BF16 assistant projections use their ordinary execution. The normalized target
-output and both assistant outputs (draft logits input and backbone feedback)
+BF16 assistants also use fused RMSNorm/projection kernels for small Q/gate-up
+projections and custom O/down projections, without activation quantization.
+Their concatenation/projection kernel uses BF16 weights, replicated once
+after loading (about 22 MiB extra per rank), to remove the same draft-step
+all-gather. Larger batches retain ordinary sharded GEMMs.
+The normalized target output and both assistant outputs (draft logits input and backbone feedback)
 retain their existing roles. Auxiliary hidden-state extraction retains the
 ordinary target loop. Explicit selection rejects fast prefill, LoRA, MoE and
 unsupported parallelism at startup. These fusions preserve native raw-scale
 FP8 tie rounding; FP32 reduction order and split-K projection accumulation can
 still affect numerical results.
 
+BF16 targets use the same fused attention preparation and full-chain
+normalization/residual/scalar producers, writing BF16 activations without
+quantization. Both target weight formats use compact BF16 inter-layer carry;
+the post-attention residual remains FP32. BF16 producer/consumer PDL uses
+separate BF16 matrix instructions and shape-specific dispatch: TP2 gate/up
+projections below 32 rows and TP8 sliding QKV projections up to eight rows.
+Other BF16 projections retain ordinary GEMMs.
+
 For example, add the following to a TP8 Gemma4 31B FP8 server command with
 `VLLM_USE_DEEP_GEMM_E8M0=1` and
 `--additional-config '{"decode_backend":"latency_specialized"}'`:
 
 ```bash
---speculative-config '{"method":"mtp","model":"/path/to/gemma4-assistant","num_speculative_tokens":4}'
+--speculative-config '{"method":"mtp","model":"/path/to/gemma4-assistant-FP8-block","num_speculative_tokens":4}'
 ```
 
-Use `num_speculative_tokens` values 1, 2, 3 or 4 for the validated depth matrix.
-The assistant checkpoint may use BF16 or compatible group128 block-FP8 weights.
+The supported `num_speculative_tokens` values are 1, 2, 3 and 4.
+For like-for-like deployment benchmarks, pair FP8 targets with compatible
+group128 block-FP8 assistants and BF16 targets with BF16 assistants. Record both
+checkpoint revisions and verify the loaded projection weight dtypes.
 Verification batches below 32 rows fuse raw-scale FP8 quantization into the
 full-chain normalization producer and into target GELU/gating. Larger target
 GELU/gating batches also produce FP8 directly, using UE8-rounded scales.
@@ -116,7 +134,7 @@ rounding point. Normalization statistics and the post-attention residual still
 use FP32. This reduces carry traffic without changing its storage precision
 relative to that rounding point.
 
-The full-chain path also connects normalization to gate/up and local QKV GEMMs
+The FP8 full-chain path also connects normalization to gate/up and local QKV GEMMs
 using programmatic dependent launch (PDL). The GEMM stages independent weights
 before waiting for normalization, then reads the local FP8 activation. This
 applies below 32 rows to supported 5376-input projections; larger batches retain
@@ -127,7 +145,33 @@ They are cached under `VLLM_CACHE_ROOT`; unavailable builds retain the existing
 path. Disable only this optimization with
 `--additional-config '{"decode_backend":"latency_specialized","gemma4_pdl":false}'`.
 
-Local QKV projections with up to eight rows use six K partitions. QKV
+An additional experimental setting,
+`"gemma4_fused_allreduce":true`, combines the target's row-parallel reductions
+with post-normalization, residual/scalar operations, pre-normalization and
+group128 FP8 production (or BF16 output). It defaults to disabled and requires
+the MNNVL workspace on TP2/4/8. By default, batches up to 128 rows within
+FlashInfer's AUTO one-shot threshold use the fused kernel. Larger batches
+use ordinary reductions unless a matching two-shot route is configured.
+The final layer uses its existing reduction and output norm.
+This setting preserves the separate PDL projection and QKV-preparation paths.
+Its dedicated three-buffer workspace adds approximately 8/16/32 MiB per rank
+at TP2/4/8, before allocation alignment.
+
+The specialized backend accepts the following optional settings in
+`--additional-config` for matching-precision FP8 or BF16 target and assistant
+checkpoints.
+
+| Setting | Effect |
+| --- | --- |
+| `gemma4_wide_two_shot_routes` | Selects the two-shot target collective for specific row counts, reduction modes and output dtypes. For example, the FP8 TP4 configuration `{"40:0:fp8":8,"40:1:fp8":8,"40:2:fp8":8}` requests epilogue width 8 at 40 rows for all three modes. Use with `gemma4_fused_allreduce`. |
+| `gemma4_collective_range_guard` | With fused all-reduce enabled, exposes the ordinary reduction to the compiler in ranges above the one-shot limit and preserves explicitly configured two-shot row counts. |
+| `gemma4_fused_dense_head` | Enables the fused assistant head at supported batch shapes for four speculative tokens. |
+| `gemma4_compact_first_draft_batches` | Selects compact first-draft preparation for the listed capture batch sizes. Batch 32 supports TP2, TP4 and TP8. Batch 40 requires FP8 at TP8. |
+| `gemma4_compact_global_splits` | Sets the global attention split count during eligible compact 32-request first drafts with maximum model length 4096. The supported values are 2 at TP2 and 4 at TP4. |
+| `gemma4_cached_draft_zero` | Reuses a zero residual buffer for eligible assistant all-reduce and normalization operations. |
+
+FP8 sliding and global QKV projections at TP2, TP4 and TP8 with up to eight rows
+use six K partitions. QKV
 preparation consumes the FP32 partials directly, so the path does not launch a
 separate partition-reduction kernel or materialize the full BF16 QKV tensor.
 Larger projections retain the existing geometry.

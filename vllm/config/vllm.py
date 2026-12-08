@@ -2660,11 +2660,30 @@ class VllmConfig:
         """Set the compile ranges for the compilation config."""
         compilation_config = self.compilation_config
         computed_compile_ranges_endpoints = []
+        collective_endpoints = set()
 
         # The upper bound of the compile ranges is the max_num_batched_tokens.
         compile_range_end = self.scheduler_config.max_num_batched_tokens
         if compile_range_end is not None:
             computed_compile_ranges_endpoints.append(compile_range_end)
+
+        extra = self.additional_config
+        if isinstance(extra, dict) and extra.get("gemma4_collective_range_guard"):
+            from vllm.models.gemma4.nvidia.specialized_decode.collective_range import (
+                collective_guard_ranges,
+            )
+
+            if (
+                compile_range_end is not None
+                and (guard := collective_guard_ranges(self)) is not None
+            ):
+                max_rows, wide_rows = guard
+                wide_endpoints = {end for rows in wide_rows for end in (rows - 1, rows)}
+                collective_endpoints = {
+                    end
+                    for end in wide_endpoints | {max_rows}
+                    if 0 < end < compile_range_end
+                }
 
         # Add the compile ranges for flashinfer/aiter.
         if compilation_config.pass_config.fuse_allreduce_rms:
@@ -2731,6 +2750,7 @@ class VllmConfig:
                     computed_compile_ranges_endpoints.append(x)
         compilation_config.compile_ranges_endpoints = sorted(
             computed_compile_ranges_endpoints
+            + list(collective_endpoints.difference(computed_compile_ranges_endpoints))
         )
 
     def try_verify_and_update_config(self):
